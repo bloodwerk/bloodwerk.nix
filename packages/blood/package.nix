@@ -7,6 +7,7 @@
   makeWrapper,
   clang,
   lld,
+  llvmPackages_21,
 }:
 let
   version = "0.0.28";
@@ -54,6 +55,7 @@ stdenvNoCC.mkDerivation {
     tar -xzf "$src" -C "$out/libexec/blood"
     autoPatchelf "$out/libexec/blood/blood" "$out/libexec/blood/blood-dev"
     wrapProgram "$out/libexec/blood/blood" \
+      --set-default BLOOD_LIBLLVM ${llvmPackages_21.llvm.lib}/lib/libLLVM.so \
       --prefix PATH : ${
         lib.makeBinPath [
           clang
@@ -61,6 +63,7 @@ stdenvNoCC.mkDerivation {
         ]
       }
     wrapProgram "$out/libexec/blood/blood-dev" \
+      --set-default BLOOD_LIBLLVM ${llvmPackages_21.llvm.lib}/lib/libLLVM.so \
       --prefix PATH : ${
         lib.makeBinPath [
           clang
