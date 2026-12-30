@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  updater-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          extra_nix_config: |
+            extra-experimental-features = nix-command flakes
+            accept-flake-config = true
+      - name: Run updater unit tests
+        run: nix develop --command python3 -m unittest discover -s tests -v
+
+  flake-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      NIXPKGS_ALLOW_UNFREE: 1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          extra_nix_config: |
+            extra-experimental-features = nix-command flakes
+            accept-flake-config = true
+      - name: Run nix flake check
+        run: nix flake check --accept-flake-config --show-trace --keep-going --print-build-logs
+
+  blood-linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          extra_nix_config: |
+            extra-experimental-features = nix-command flakes
+            accept-flake-config = true
+      - name: Build Blood and run native smoke tests
+        run: |
+          nix build --accept-flake-config --print-build-logs --show-trace .#blood
+          version=$(nix eval --raw .#packages.x86_64-linux.blood.version)
+          bash scripts/smoke-blood.sh "$(readlink -f result)" "$version"
+
+  blood-linux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          extra_nix_config: |
+            extra-experimental-features = nix-command flakes
+            accept-flake-config = true
+      - name: Build Blood and run native smoke tests
+        run: |
+          nix build --accept-flake-config --print-build-logs --show-trace .#blood
+          version=$(nix eval --raw .#packages.aarch64-linux.blood.version)
+          bash scripts/smoke-blood.sh "$(readlink -f result)" "$version"

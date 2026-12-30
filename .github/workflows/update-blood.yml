@@ -1,0 +1,327 @@
+name: Blood release update
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional Blood release tag, for example v0.0.29
+        required: false
+        type: string
+      dry_run:
+        description: Validate the candidate without creating or updating a pull request
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: update-blood
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  discover:
+    if: github.repository == 'bloodwerk/bloodwerk.nix' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.result.outputs.changed }}
+      base_sha: ${{ steps.result.outputs.base_sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          extra_nix_config: |
+            extra-experimental-features = nix-command flakes
+            accept-flake-config = true
+      - name: Run updater tests
+        run: nix develop --command python3 -m unittest discover -s tests -v
+      - name: Discover and verify upstream release
+        id: result
+        env:
+          BLOOD_TAG: ${{ inputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -n "$BLOOD_TAG" ]]; then
+            nix develop --command python3 packages/blood/update.py --apply --tag "$BLOOD_TAG" \
+              > "$RUNNER_TEMP/blood-update.json"
+          else
+            nix develop --command python3 packages/blood/update.py --apply \
+              > "$RUNNER_TEMP/blood-update.json"
+          fi
+          cat "$RUNNER_TEMP/blood-update.json"
+          status=$(jq -r '.status' "$RUNNER_TEMP/blood-update.json")
+          if [[ "$status" == updated ]]; then
+            changed=true
+          else
+            changed=false
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Prepare validated patch artifact
+        if: steps.result.outputs.changed == 'true'
+        run: |
+          changed_files=$(git diff --name-only)
+          if [[ "$changed_files" != packages/blood/package.nix ]]; then
+            printf 'Unexpected changed files: %s\n' "$changed_files" >&2
+            exit 1
+          fi
+          git diff --check
+          git diff --exit-code -- flake.lock
+          git diff --binary -- packages/blood/package.nix > "$RUNNER_TEMP/blood-update.patch"
+          cp "$RUNNER_TEMP/blood-update.json" "$RUNNER_TEMP/manifest.json"
+          git rev-parse HEAD > "$RUNNER_TEMP/base-sha.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.result.outputs.changed == 'true'
+        with:
+          name: blood-update-candidate
+          path: |
+            ${{ runner.temp }}/blood-update.patch
+            ${{ runner.temp }}/manifest.json
+            ${{ runner.temp }}/base-sha.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  validate:
+    needs: discover
+    if: needs.discover.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            arch: x86_64
+            runner: ubuntu-24.04
+          - system: aarch64-linux
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+    name: blood-linux-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ needs.discover.outputs.base_sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          extra_nix_config: |
+            extra-experimental-features = nix-command flakes
+            accept-flake-config = true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: blood-update-candidate
+          path: ${{ runner.temp }}/blood-update
+      - name: Validate artifact and apply candidate
+        env:
+          BASE_SHA: ${{ needs.discover.outputs.base_sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          root = Path(__import__("os").environ["RUNNER_TEMP"]) / "blood-update"
+          manifest = json.loads((root / "manifest.json").read_text())
+          if manifest["status"] != "updated":
+              raise SystemExit("candidate manifest is not an update")
+          if manifest["changed_files"] != ["packages/blood/package.nix"]:
+              raise SystemExit("candidate manifest has an unexpected changed-file list")
+          version = manifest["new_version"]
+          if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None:
+              raise SystemExit("candidate version is malformed")
+          if manifest["release_url"] != f"https://github.com/anomalyco/blood/releases/tag/v{version}":
+              raise SystemExit("candidate release URL is unexpected")
+          assets = manifest["assets"]
+          expected_assets = {
+              "x86_64-linux": f"blood-{version}-linux-x86_64.tar.gz",
+              "aarch64-linux": f"blood-{version}-linux-arm64.tar.gz",
+          }
+          systems = {asset["system"] for asset in assets}
+          if len(assets) != 2 or systems != set(expected_assets):
+              raise SystemExit("candidate does not contain exactly both Linux architectures")
+          if any(asset["name"] != expected_assets[asset["system"]] for asset in assets):
+              raise SystemExit("candidate contains an unexpected archive name")
+          if any(re.fullmatch(r"[0-9a-f]{64}", asset["sha256"]) is None for asset in assets):
+              raise SystemExit("candidate contains a malformed archive digest")
+          if any(re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", asset["sri"]) is None for asset in assets):
+              raise SystemExit("candidate contains a malformed SRI hash")
+          if (root / "base-sha.txt").read_text().strip() != os.environ["BASE_SHA"]:
+              raise SystemExit("candidate artifact base does not match checkout")
+          patch = root / "blood-update.patch"
+          numstat = subprocess.check_output(["git", "apply", "--numstat", str(patch)], text=True)
+          paths = [line.split("\t", 2)[-1] for line in numstat.splitlines()]
+          if paths != ["packages/blood/package.nix"]:
+              raise SystemExit(f"patch changes unexpected paths: {paths!r}")
+          subprocess.run(["git", "apply", "--check", str(patch)], check=True)
+          subprocess.run(["git", "apply", str(patch)], check=True)
+          PY
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git diff --name-only)" = packages/blood/package.nix
+      - name: Run updater unit tests
+        run: nix develop --command python3 -m unittest discover -s tests -v
+      - name: Check formatting
+        run: |
+          cp packages/blood/package.nix "$RUNNER_TEMP/package-before-format.nix"
+          nix fmt
+          cmp packages/blood/package.nix "$RUNNER_TEMP/package-before-format.nix"
+          test "$(git diff --name-only)" = packages/blood/package.nix
+          git diff --check
+      - name: Check flake and build Blood natively
+        env:
+          BLOOD_SYSTEM: ${{ matrix.system }}
+        run: |
+          nix flake check --accept-flake-config --show-trace --keep-going --print-build-logs
+          nix build --accept-flake-config --show-trace --print-build-logs .#blood
+          expected_version=$(jq -r '.new_version' "$RUNNER_TEMP/blood-update/manifest.json")
+          bash scripts/smoke-blood.sh "$(readlink -f result)" "$expected_version"
+
+  propose:
+    needs:
+      - discover
+      - validate
+    if: needs.discover.outputs.changed == 'true' && inputs.dry_run != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ secrets.BLOODWERK_BOT_TOKEN }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ needs.discover.outputs.base_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: blood-update-candidate
+          path: ${{ runner.temp }}/blood-update
+      - name: Check credentials and prepare PR metadata
+        id: credentials
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo 'BLOODWERK_BOT_TOKEN is not configured. Candidate validation completed, but no PR was created.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          gh auth setup-git
+          git fetch origin refs/heads/main:refs/remotes/origin/main
+          manifest="$RUNNER_TEMP/blood-update/manifest.json"
+          old_version=$(jq -r '.old_version' "$manifest")
+          new_version=$(jq -r '.new_version' "$manifest")
+          release_url=$(jq -r '.release_url' "$manifest")
+          {
+            printf 'Automated Blood release update from %s to %s.\n\n' "$old_version" "$new_version"
+            printf 'Upstream release: %s\n\n' "$release_url"
+            printf '| Nix system | Asset | SHA-256 |\n|---|---|---|\n'
+            jq -r '.assets[] | "| \(.system) | `\(.name)` | `\(.sha256)` |"' "$manifest"
+            printf '\nValidated on native x86_64-linux and aarch64-linux runners.\n\n'
+            printf 'See [upstream upgrade notes](https://github.com/anomalyco/blood/releases/download/v%s/UPGRADE.md).\n' "$new_version"
+          } > "$RUNNER_TEMP/pr-body.md"
+          echo "title=blood: $old_version -> $new_version" >> "$GITHUB_OUTPUT"
+      - name: Create or safely update the bot pull request
+        if: steps.credentials.outputs.enabled == 'true'
+        env:
+          BASE_SHA: ${{ needs.discover.outputs.base_sha }}
+          PR_TITLE: ${{ steps.credentials.outputs.title }}
+          PR_BRANCH: automation/blood-update
+        run: |
+          current_main=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [[ "$current_main" != "$BASE_SHA" ]]; then
+            echo 'main changed after candidate validation; aborting without publishing the patch.' >&2
+            exit 1
+          fi
+          bot_login=$(gh api user --jq .login)
+          if [[ -z "$bot_login" ]]; then
+            echo 'Could not identify the configured bot token owner.' >&2
+            exit 1
+          fi
+          git config user.name "$bot_login"
+          git config user.email "$bot_login@users.noreply.github.com"
+          patch="$RUNNER_TEMP/blood-update/blood-update.patch"
+          pr_json=$(gh pr list --state open --base main --head "$GITHUB_REPOSITORY_OWNER:$PR_BRANCH" --json number,author --limit 2)
+          pr_count=$(jq 'length' <<<"$pr_json")
+          if (( pr_count > 1 )); then
+            echo 'More than one open PR uses the automation branch; refusing to change it.' >&2
+            exit 1
+          fi
+          remote_line=$(git ls-remote --heads origin "refs/heads/$PR_BRANCH")
+          remote_oid=${remote_line%%[[:space:]]*}
+          if [[ -n "$remote_line" ]]; then
+            if [[ "$pr_count" != 1 ]]; then
+              echo 'The automation branch exists without one open PR; refusing to overwrite it.' >&2
+              exit 1
+            fi
+            pr_author=$(jq -r '.[0].author.login' <<<"$pr_json")
+            if [[ "$pr_author" != "$bot_login" ]]; then
+              echo 'The existing update PR is not owned by the configured bot.' >&2
+              exit 1
+            fi
+            git fetch origin "refs/heads/$PR_BRANCH:refs/remotes/origin/$PR_BRANCH"
+            changed_files=$(git diff --name-only origin/main..."refs/remotes/origin/$PR_BRANCH")
+            if [[ "$changed_files" != packages/blood/package.nix ]]; then
+              echo 'The existing update branch contains unexpected files; refusing to overwrite it.' >&2
+              exit 1
+            fi
+            while read -r commit; do
+              [[ -n "$commit" ]] || continue
+              author=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit" --jq '.author.login // empty')
+              if [[ "$author" != "$bot_login" ]]; then
+                echo 'The existing update branch contains a non-bot commit; refusing to overwrite it.' >&2
+                exit 1
+              fi
+            done < <(git rev-list origin/main.."refs/remotes/origin/$PR_BRANCH")
+            git apply --check "$patch"
+            git apply "$patch"
+            candidate_file="$RUNNER_TEMP/candidate-package.nix"
+            git show "refs/remotes/origin/$PR_BRANCH:packages/blood/package.nix" > "$candidate_file"
+            if ! cmp -s packages/blood/package.nix "$candidate_file"; then
+              git reset --hard origin/main
+              git checkout -B "$PR_BRANCH" origin/main
+              git apply "$patch"
+              git add packages/blood/package.nix
+              git commit -m "$PR_TITLE"
+              current_main=$(git ls-remote origin refs/heads/main | cut -f1)
+              if [[ "$current_main" != "$BASE_SHA" ]]; then
+                echo 'main changed before branch update; aborting.' >&2
+                exit 1
+              fi
+              git push --force-with-lease="refs/heads/$PR_BRANCH:$remote_oid" origin "$PR_BRANCH"
+            else
+              git reset --hard origin/main
+              git checkout -B "$PR_BRANCH" "refs/remotes/origin/$PR_BRANCH"
+            fi
+          else
+            git checkout -b "$PR_BRANCH" origin/main
+            git apply --check "$patch"
+            git apply "$patch"
+            git add packages/blood/package.nix
+            git commit -m "$PR_TITLE"
+            current_main=$(git ls-remote origin refs/heads/main | cut -f1)
+            if [[ "$current_main" != "$BASE_SHA" ]]; then
+              echo 'main changed before branch publication; aborting.' >&2
+              exit 1
+            fi
+            git push origin "$PR_BRANCH"
+          fi
+          pr_number=$(jq -r '.[0].number // empty' <<<"$pr_json")
+          if [[ -n "$pr_number" ]]; then
+            gh pr edit "$pr_number" --title "$PR_TITLE" --body-file "$RUNNER_TEMP/pr-body.md"
+            echo "Updated existing Blood update PR #$pr_number." >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh pr create --base main --head "$PR_BRANCH" --title "$PR_TITLE" --body-file "$RUNNER_TEMP/pr-body.md"
+            echo 'Created a Blood update PR after native validation.' >> "$GITHUB_STEP_SUMMARY"
+          fi
