@@ -1,0 +1,7 @@
+Package {
+    name: "zed"
+    ffi: Ffi {
+        symbols: ["zed_crc"]
+        common: Link { c_sources: ["c/zed.c"], include_dirs: ["include"] }
+    }
+}

@@ -6,10 +6,14 @@ import argparse
 import base64
 import difflib
 import hashlib
+import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from dataclasses import dataclass
@@ -22,19 +26,38 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .hash import hex_to_sri
 
 API_RELEASES = "https://api.github.com/repos/anomalyco/blood/releases"
+API_COMMITS = "https://api.github.com/repos/anomalyco/blood/commits"
 RELEASES = "https://github.com/anomalyco/blood/releases"
 VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+", re.ASCII)
 HEX_RE = re.compile(r"[0-9a-fA-F]{64}", re.ASCII)
-CHECKSUM_RE = re.compile(r"([0-9a-fA-F]{64})[ \t]+[* ]?([A-Za-z0-9][A-Za-z0-9._+-]*)", re.ASCII)
+COMMIT_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
+SRI_RE = re.compile(r"sha256-[A-Za-z0-9+/]{43}=", re.ASCII)
+NIX32_RE = re.compile(r"[0-9abcdfghijklmnpqrsvwxyz]{52}", re.ASCII)
+CHECKSUM_RE = re.compile(
+    r"([0-9a-fA-F]{64})[ \t]+[* ]?([A-Za-z0-9][A-Za-z0-9._+-]*)", re.ASCII
+)
 REQUIRED_ASSETS = {
     "x86_64-linux": ("x86_64", "linux-x86_64"),
     "aarch64-linux": ("arm64", "linux-arm64"),
 }
 ASSET_HOSTS = {"github.com", "release-assets.githubusercontent.com"}
+SOURCE_HOSTS = {"github.com", "codeload.github.com"}
 API_HOSTS = {"api.github.com"}
 REQUEST_TIMEOUT = 30
 MAX_CHECKSUM_BYTES = 1_000_000
 MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+MAX_SOURCE_ARCHIVE_BYTES = 256 * 1024 * 1024
+PACKAGE_LOCK_SCHEMA = 1
+PACKAGE_CACHE_SCHEMA = 3
+PACKAGE_GIT_RECEIPT_DOMAIN = "blood.pkg.git.v3"
+PACKAGE_TAG_RECEIPT_DOMAIN = "blood.pkg.tag.v1"
+PACKAGE_WORKSPACE_RECEIPT_DOMAIN = "blood.pkg.ws-member.v2"
+SOURCE_FILES = (
+    "compiler/ir/version.blood",
+    "compiler/drive_core/workspace/lock.blood",
+    "compiler/drive_core/workspace/pkg_mount.blood",
+    "compiler/drive_core/workspace/ws_sibling.blood",
+)
 
 
 class UpdateError(Exception):
@@ -57,6 +80,8 @@ class Proposal:
     new_version: str
     release_url: str
     assets: tuple[AssetDigest, ...]
+    source_rev: str
+    source_hash: str
     updated_text: str
 
 
@@ -74,6 +99,7 @@ def release_version(tag: str) -> str:
         raise UpdateError(f"invalid Blood release tag {tag!r}; expected vX.Y.Z")
     return tag[1:]
 
+
 def _allowed_url(url: str, allowed_hosts: set[str]) -> bool:
     try:
         parsed = urlsplit(url)
@@ -87,6 +113,7 @@ def _allowed_url(url: str, allowed_hosts: set[str]) -> bool:
         and parsed.username is None
         and parsed.password is None
     )
+
 
 class SafeRedirectHandler(HTTPRedirectHandler):
     """Reject non-HTTPS redirects and redirects outside the expected hosts."""
@@ -113,11 +140,14 @@ def _fetch(
     url: str,
     *,
     api: bool,
+    allowed_hosts: set[str] | None = None,
     hash_only: bool = False,
     max_bytes: int | None = None,
     timeout: int = REQUEST_TIMEOUT,
 ) -> bytes | str:
-    allowed_hosts = API_HOSTS if api else ASSET_HOSTS
+    allowed_hosts = (
+        (API_HOSTS if api else ASSET_HOSTS) if allowed_hosts is None else allowed_hosts
+    )
     if not _allowed_url(url, allowed_hosts):
         raise UpdateError(f"refusing unexpected {'API' if api else 'asset'} URL")
 
@@ -162,7 +192,9 @@ def _fetch(
             if error.code == 429 or 500 <= error.code < 600:
                 last_error = f"HTTP {error.code}"
             else:
-                raise UpdateError(f"HTTP {error.code} while fetching release data") from error
+                raise UpdateError(
+                    f"HTTP {error.code} while fetching release data"
+                ) from error
         except (URLError, TimeoutError, OSError) as error:
             last_error = str(error)
         if attempt < 2:
@@ -182,6 +214,220 @@ def fetch_json(url: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise UpdateError("GitHub API returned an unexpected response")
     return data
+
+
+def _source_archive_files(archive: bytes) -> dict[str, str]:
+    wanted = set(SOURCE_FILES)
+    found: dict[str, str] = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as source:
+            for member in source.getmembers():
+                parts = member.name.split("/", 1)
+                if len(parts) != 2 or parts[1] not in wanted:
+                    continue
+                relative = parts[1]
+                if relative in found:
+                    raise UpdateError(f"Blood source archive has duplicate {relative}")
+                if not member.isfile() or member.size > 1_000_000:
+                    raise UpdateError(f"Blood source archive has invalid {relative}")
+                stream = source.extractfile(member)
+                if stream is None:
+                    raise UpdateError(f"Blood source archive is missing {relative}")
+                with stream:
+                    raw = stream.read(member.size + 1)
+                if len(raw) != member.size:
+                    raise UpdateError(f"Blood source archive has truncated {relative}")
+                found[relative] = raw.decode("utf-8")
+    except (OSError, EOFError, tarfile.TarError, UnicodeDecodeError) as error:
+        raise UpdateError(f"could not read Blood source archive: {error}") from error
+    missing = wanted - found.keys()
+    if missing:
+        raise UpdateError(
+            f"Blood source archive is missing {', '.join(sorted(missing))}"
+        )
+    return found
+
+
+def validate_compiler_source(archive: bytes, version: str) -> None:
+    files = _source_archive_files(archive)
+    version_source = files["compiler/ir/version.blood"]
+    values: list[int] = []
+    for component in ("MAJOR", "MINOR", "PATCH"):
+        match = re.search(
+            rf"(?m)^pub const BLOOD_VERSION_{component}: u16 = ([0-9]+)u16$",
+            version_source,
+        )
+        if match is None:
+            raise UpdateError(f"Blood source has no numeric BLOOD_VERSION_{component}")
+        values.append(int(match.group(1)))
+    source_version = ".".join(str(value) for value in values)
+    if source_version != version:
+        raise UpdateError(
+            f"Blood release tag v{version} contains compiler source version {source_version}"
+        )
+
+    lock_source = files["compiler/drive_core/workspace/lock.blood"]
+    schema = re.search(r"(?m)^const LOCK_SCHEMA_VERSION: u64 = ([0-9]+)$", lock_source)
+    if schema is None or int(schema.group(1)) != PACKAGE_LOCK_SCHEMA:
+        actual = schema.group(1) if schema is not None else "missing"
+        raise UpdateError(
+            f"Blood package.lock schema {actual} is unsupported; expected schema {PACKAGE_LOCK_SCHEMA}"
+        )
+    locked_dep = re.search(r"(?ms)^pub struct LockedDep \{(.*?)^\}", lock_source)
+    if locked_dep is None:
+        raise UpdateError("Blood source has no LockedDep definition")
+    required_fields = {
+        "name",
+        "url",
+        "rev",
+        "commit",
+        "hash",
+        "path",
+        "deps",
+        "caps",
+        "allow_ffi",
+        "allow_callbacks",
+    }
+    present_fields = set(re.findall(r"(?m)^\s+([a-z_]+):", locked_dep.group(1)))
+    missing_fields = required_fields - present_fields
+    if missing_fields:
+        raise UpdateError(
+            f"Blood LockedDep fields are incompatible: missing {', '.join(sorted(missing_fields))}"
+        )
+
+    git_receipt = re.search(
+        r"(?ms)^fn pkg_git_receipt\([^\n]*\) \{(.*?)^\}",
+        files["compiler/drive_core/workspace/pkg_mount.blood"],
+    )
+    if git_receipt is None or any(
+        marker not in git_receipt.group(1)
+        for marker in (
+            "d.url.clone()",
+            "d.rev.clone()",
+            "d.path.clone()",
+            "d.hash.clone()",
+            f'"{PACKAGE_GIT_RECEIPT_DOMAIN}"',
+        )
+    ):
+        raise UpdateError("Blood Git package-cache receipt format is incompatible")
+
+    tag_receipt = re.search(
+        r"(?ms)^pub fn pkg_official_tag_receipt\([^\n]*\) .*?\{(.*?)^\}",
+        files["compiler/drive_core/workspace/pkg_mount.blood"],
+    )
+    if tag_receipt is None or any(
+        marker not in tag_receipt.group(1)
+        for marker in (
+            "pkg_fetch_url(url)",
+            "tag_ref.clone()",
+            "commit.clone()",
+            f'"{PACKAGE_TAG_RECEIPT_DOMAIN}"',
+        )
+    ):
+        raise UpdateError("Blood package tag receipt format is incompatible")
+
+    workspace_receipt = re.search(
+        r"(?ms)^priv fn pkg_ws_member_receipt\([^\n]*\) .*?\{(.*?)^\}",
+        files["compiler/drive_core/workspace/ws_sibling.blood"],
+    )
+    if workspace_receipt is None or any(
+        marker not in workspace_receipt.group(1)
+        for marker in (
+            "pkg_fetch_url(url)",
+            "commit.clone()",
+            "dep_name.clone()",
+            f'"{PACKAGE_WORKSPACE_RECEIPT_DOMAIN}"',
+        )
+    ):
+        raise UpdateError(
+            "Blood workspace package-cache receipt format is incompatible"
+        )
+
+
+def nix_unpack_hash(archive: bytes) -> str:
+    if shutil.which("nix-prefetch-url") is None or shutil.which("nix") is None:
+        raise UpdateError("Nix is required to calculate the Blood source hash")
+    with tempfile.TemporaryDirectory(prefix="blood-source-hash-") as temporary:
+        path = Path(temporary) / "blood-source.tar.gz"
+        path.write_bytes(archive)
+        try:
+            prefetched = subprocess.run(
+                ["nix-prefetch-url", "--unpack", "--type", "sha256", path.as_uri()],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise UpdateError(
+                f"could not prefetch Blood source archive: {error}"
+            ) from error
+        if prefetched.returncode != 0:
+            raise UpdateError(
+                f"could not prefetch Blood source archive: {prefetched.stderr.strip()}"
+            )
+        nix32 = (
+            prefetched.stdout.strip().splitlines()[-1]
+            if prefetched.stdout.strip()
+            else ""
+        )
+        if NIX32_RE.fullmatch(nix32) is None:
+            raise UpdateError("nix-prefetch-url returned an invalid source hash")
+        try:
+            converted = subprocess.run(
+                [
+                    "nix",
+                    "hash",
+                    "convert",
+                    "--hash-algo",
+                    "sha256",
+                    "--from",
+                    "nix32",
+                    "--to",
+                    "sri",
+                    nix32,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise UpdateError(
+                f"could not convert Blood source hash: {error}"
+            ) from error
+        result = converted.stdout.strip()
+        if converted.returncode != 0 or not valid_sri(result):
+            raise UpdateError("nix hash convert returned an invalid source hash")
+        return result
+
+
+def valid_sri(value: str) -> bool:
+    if SRI_RE.fullmatch(value) is None:
+        return False
+    try:
+        return len(base64.b64decode(value.removeprefix("sha256-"), validate=True)) == 32
+    except ValueError:
+        return False
+
+
+def fetch_source_identity(tag: str) -> tuple[str, str]:
+    commit_record = fetch_json(f"{API_COMMITS}/{tag}")
+    source_rev = commit_record.get("sha")
+    if not isinstance(source_rev, str) or COMMIT_RE.fullmatch(source_rev) is None:
+        raise UpdateError("GitHub returned an invalid Blood source commit")
+    archive_url = f"https://github.com/anomalyco/blood/archive/{source_rev}.tar.gz"
+    archive = _fetch(
+        archive_url,
+        api=False,
+        allowed_hosts=SOURCE_HOSTS,
+        max_bytes=MAX_SOURCE_ARCHIVE_BYTES,
+    )
+    if not isinstance(archive, bytes):
+        raise UpdateError("Blood source archive fetch did not return bytes")
+    version = release_version(tag)
+    validate_compiler_source(archive, version)
+    return source_rev, nix_unpack_hash(archive)
 
 
 def fetch_release(tag: str | None) -> dict[str, Any]:
@@ -210,9 +456,13 @@ def _release_assets(release: dict[str, Any], tag: str) -> dict[str, dict[str, An
     if release.get("draft") is not False:
         raise UpdateError(f"release {tag} is a draft or has invalid draft metadata")
     if release.get("prerelease") is not False:
-        raise UpdateError(f"release {tag} is a prerelease or has invalid prerelease metadata")
+        raise UpdateError(
+            f"release {tag} is a prerelease or has invalid prerelease metadata"
+        )
     if release.get("tag_name") != tag:
-        raise UpdateError(f"GitHub returned a different tag than requested: {release.get('tag_name')!r}")
+        raise UpdateError(
+            f"GitHub returned a different tag than requested: {release.get('tag_name')!r}"
+        )
 
     expected_release_url = f"{RELEASES}/tag/{tag}"
     if release.get("html_url") != expected_release_url:
@@ -240,10 +490,14 @@ def _release_assets(release: dict[str, Any], tag: str) -> dict[str, dict[str, An
         selected[name] = asset
     for name, count in counts.items():
         if count != 1:
-            raise UpdateError(f"expected exactly one release asset named {name}, found {count}")
+            raise UpdateError(
+                f"expected exactly one release asset named {name}, found {count}"
+            )
 
     for name, asset in selected.items():
-        expected_url = f"https://github.com/anomalyco/blood/releases/download/{tag}/{name}"
+        expected_url = (
+            f"https://github.com/anomalyco/blood/releases/download/{tag}/{name}"
+        )
         if asset.get("browser_download_url") != expected_url:
             raise UpdateError(f"unexpected download URL for release asset {name}")
         _api_digest(asset, name)
@@ -290,7 +544,9 @@ def package_version_and_hashes(text: str) -> tuple[str, dict[str, str]]:
         if not hash_fields[0].startswith("sha256-"):
             raise UpdateError(f"invalid SRI hash for {system}")
         try:
-            digest_bytes = base64.b64decode(hash_fields[0].removeprefix("sha256-"), validate=True)
+            digest_bytes = base64.b64decode(
+                hash_fields[0].removeprefix("sha256-"), validate=True
+            )
         except ValueError as error:
             raise UpdateError(f"invalid SRI hash for {system}") from error
         if len(digest_bytes) != 32:
@@ -299,18 +555,73 @@ def package_version_and_hashes(text: str) -> tuple[str, dict[str, str]]:
     return version, hashes
 
 
-def rewrite_package(text: str, version: str, hashes: dict[str, str]) -> str:
-    """Replace only the inline version and the two supported archive hashes."""
+def package_source_metadata(text: str) -> tuple[str, str]:
+    source_revs = re.findall(r'(?m)^  sourceRev = "([^"]+)";$', text)
+    source_hashes = re.findall(r'(?m)^  sourceHash = "([^"]+)";$', text)
+    if len(source_revs) != 1 or COMMIT_RE.fullmatch(source_revs[0]) is None:
+        raise UpdateError(
+            "expected exactly one valid inline Blood sourceRev in package.nix"
+        )
+    if len(source_hashes) != 1 or not valid_sri(source_hashes[0]):
+        raise UpdateError(
+            "expected exactly one valid inline Blood sourceHash in package.nix"
+        )
+
+    integer_fields = {
+        "bloodPackageLockSchema": PACKAGE_LOCK_SCHEMA,
+        "bloodPackageCacheSchema": PACKAGE_CACHE_SCHEMA,
+    }
+    for name, supported in integer_fields.items():
+        fields = re.findall(rf"(?m)^    {name} = ([0-9]+);$", text)
+        if len(fields) != 1 or int(fields[0]) != supported:
+            actual = fields[0] if len(fields) == 1 else "missing or duplicate"
+            raise UpdateError(f"package.nix declares unsupported {name} {actual}")
+
+    string_fields = {
+        "bloodPackageGitReceiptDomain": PACKAGE_GIT_RECEIPT_DOMAIN,
+        "bloodPackageTagReceiptDomain": PACKAGE_TAG_RECEIPT_DOMAIN,
+        "bloodPackageWorkspaceReceiptDomain": PACKAGE_WORKSPACE_RECEIPT_DOMAIN,
+    }
+    for name, expected_domain in string_fields.items():
+        fields = re.findall(rf'(?m)^    {name} = "([^"]+)";$', text)
+        if fields != [expected_domain]:
+            raise UpdateError(f"package.nix declares unsupported {name}")
+    return source_revs[0], source_hashes[0]
+
+
+def rewrite_package(
+    text: str,
+    version: str,
+    hashes: dict[str, str],
+    source_rev: str,
+    source_hash: str,
+) -> str:
+    """Replace the release version, source pin, and supported archive hashes."""
     version_tuple(version)
     if set(hashes) != set(REQUIRED_ASSETS):
-        raise UpdateError("candidate does not contain exactly the supported system hashes")
+        raise UpdateError(
+            "candidate does not contain exactly the supported system hashes"
+        )
+    if COMMIT_RE.fullmatch(source_rev) is None or not valid_sri(source_hash):
+        raise UpdateError("candidate contains invalid Blood source identity")
     package_version_and_hashes(text)
+    package_source_metadata(text)
     edits: list[tuple[int, int, str]] = []
 
-    version_match = re.search(r'(?m)^  version = "([^"]+)";$', text)
-    if version_match is None:
-        raise UpdateError("missing inline version while preparing update")
-    edits.append((version_match.start(1), version_match.end(1), version))
+    inline_values = {
+        "version": (r'(?m)^  version = "([^"]+)";$', version),
+        "sourceRev": (r'(?m)^  sourceRev = "([^"]+)";$', source_rev),
+        "sourceHash": (r'(?m)^  sourceHash = "([^"]+)";$', source_hash),
+    }
+    for name, (pattern, replacement) in inline_values.items():
+        matches = list(re.finditer(pattern, text))
+        if len(matches) != 1:
+            raise UpdateError(
+                f"missing or duplicate inline {name} while preparing update"
+            )
+        match = matches[0]
+        edits.append((match.start(1), match.end(1), replacement))
+
     for system in REQUIRED_ASSETS:
         block_match = re.search(
             rf"(?ms)^    {re.escape(system)} = \{{\n(.*?)^    \}};",
@@ -329,6 +640,7 @@ def rewrite_package(text: str, version: str, hashes: dict[str, str]) -> str:
     for start, end, replacement in sorted(edits, reverse=True):
         result = result[:start] + replacement + result[end:]
     package_version_and_hashes(result)
+    package_source_metadata(result)
     return result
 
 
@@ -338,9 +650,11 @@ def prepare_update(
     *,
     read_asset: Any,
     hash_asset: Any,
+    source_identity: Any = None,
 ) -> Proposal:
-    """Validate release metadata and both raw archive hashes before proposing edits."""
+    """Validate release metadata, source compatibility, and both archive hashes."""
     old_version, old_hashes = package_version_and_hashes(package_text)
+    current_source_rev, current_source_hash = package_source_metadata(package_text)
     tag = release.get("tag_name")
     if not isinstance(tag, str):
         raise UpdateError("release has no valid tag_name")
@@ -351,7 +665,16 @@ def prepare_update(
 
     assets = _release_assets(release, tag)
     if candidate_order < current_order:
-        return Proposal("older-release", old_version, new_version, release_url, (), package_text)
+        return Proposal(
+            "older-release",
+            old_version,
+            new_version,
+            release_url,
+            (),
+            current_source_rev,
+            current_source_hash,
+            package_text,
+        )
     sums_asset = assets["SHA256SUMS.txt"]
     sums_url = str(sums_asset["browser_download_url"])
     sums_raw = read_asset(sums_url)
@@ -377,15 +700,22 @@ def prepare_update(
         asset = assets[name]
         api_digest = _api_digest(asset, name)
         if api_digest is not None and checksum != api_digest:
-            raise UpdateError(f"GitHub API digest disagrees with SHA256SUMS.txt for {name}")
+            raise UpdateError(
+                f"GitHub API digest disagrees with SHA256SUMS.txt for {name}"
+            )
 
         expected_sri = hex_to_sri(checksum)
         if candidate_order > current_order:
             actual_digest = hash_asset(str(asset["browser_download_url"]))
-            if not isinstance(actual_digest, str) or HEX_RE.fullmatch(actual_digest) is None:
+            if (
+                not isinstance(actual_digest, str)
+                or HEX_RE.fullmatch(actual_digest) is None
+            ):
                 raise UpdateError(f"could not calculate raw archive SHA-256 for {name}")
             if actual_digest.lower() != checksum:
-                raise UpdateError(f"downloaded archive SHA-256 disagrees with SHA256SUMS.txt for {name}")
+                raise UpdateError(
+                    f"downloaded archive SHA-256 disagrees with SHA256SUMS.txt for {name}"
+                )
         elif expected_sri != old_hashes[system]:
             raise UpdateError(
                 f"same-tag integrity anomaly for {name}: published digest differs from package.nix"
@@ -393,14 +723,45 @@ def prepare_update(
         elif api_digest is None:
             actual_digest = hash_asset(str(asset["browser_download_url"]))
             if not isinstance(actual_digest, str) or actual_digest.lower() != checksum:
-                raise UpdateError(f"same-tag integrity anomaly for {name}: archive digest changed")
+                raise UpdateError(
+                    f"same-tag integrity anomaly for {name}: archive digest changed"
+                )
 
         next_hashes[system] = expected_sri
         digests.append(AssetDigest(system, name, checksum, expected_sri, api_digest))
 
-    updated_text = rewrite_package(package_text, new_version, next_hashes)
+    if source_identity is None:
+        source_identity = fetch_source_identity
+    source_result = source_identity(tag)
+    if (
+        not isinstance(source_result, tuple)
+        or len(source_result) != 2
+        or not isinstance(source_result[0], str)
+        or not isinstance(source_result[1], str)
+    ):
+        raise UpdateError("Blood source identity fetch returned invalid metadata")
+    source_rev, source_hash = source_result
+    if COMMIT_RE.fullmatch(source_rev) is None or not valid_sri(source_hash):
+        raise UpdateError("Blood source identity fetch returned invalid metadata")
+    if candidate_order == current_order and (
+        source_rev != current_source_rev or source_hash != current_source_hash
+    ):
+        raise UpdateError("same-tag integrity anomaly for Blood source identity")
+
+    updated_text = rewrite_package(
+        package_text, new_version, next_hashes, source_rev, source_hash
+    )
     status = "update-available" if candidate_order > current_order else "no-update"
-    return Proposal(status, old_version, new_version, release_url, tuple(digests), updated_text)
+    return Proposal(
+        status,
+        old_version,
+        new_version,
+        release_url,
+        tuple(digests),
+        source_rev,
+        source_hash,
+        updated_text,
+    )
 
 
 def validate_changed_files(paths: list[str]) -> None:
@@ -431,6 +792,8 @@ def _manifest(proposal: Proposal, *, status: str, diff: str) -> dict[str, Any]:
         "status": status,
         "old_version": proposal.old_version,
         "new_version": proposal.new_version,
+        "source_rev": proposal.source_rev,
+        "source_hash": proposal.source_hash,
         "release_url": proposal.release_url,
         "assets": [
             {
@@ -455,6 +818,7 @@ def run_update(
     release_fetcher: Any = None,
     read_asset: Any = None,
     hash_asset: Any = None,
+    source_identity: Any = None,
 ) -> dict[str, Any]:
     if mode not in {"check", "dry-run", "apply"}:
         raise UpdateError(f"unsupported update mode: {mode}")
@@ -474,6 +838,7 @@ def run_update(
         release,
         read_asset=read_asset,
         hash_asset=hash_asset,
+        source_identity=source_identity,
     )
     if mode == "apply" and proposal.status == "older-release":
         raise UpdateError("refusing to write a downgrade")
@@ -499,12 +864,16 @@ def run_update(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify and update Blood release pins.")
+    parser = argparse.ArgumentParser(
+        description="Verify and update Blood release pins."
+    )
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--check", action="store_const", const="check", dest="mode")
     modes.add_argument("--dry-run", action="store_const", const="dry-run", dest="mode")
     modes.add_argument("--apply", action="store_const", const="apply", dest="mode")
-    parser.add_argument("--tag", help="inspect one explicit upstream tag, such as v0.0.29")
+    parser.add_argument(
+        "--tag", help="inspect one explicit upstream tag, such as v0.0.29"
+    )
     parser.add_argument(
         "--package-file",
         type=Path,
@@ -514,7 +883,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = run_update(args.mode, args.package_file, args.tag)
     except (OSError, UpdateError) as error:
-        print(json.dumps({"status": "error", "error": str(error)}, indent=2), file=sys.stderr)
+        print(
+            json.dumps({"status": "error", "error": str(error)}, indent=2),
+            file=sys.stderr,
+        )
         return 1
     print(json.dumps(result, indent=2))
     return 0

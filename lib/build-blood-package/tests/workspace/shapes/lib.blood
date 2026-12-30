@@ -1,0 +1,10 @@
+namespace shapes
+
+pub struct Point {
+    x: i32
+    y: i32
+}
+
+pub fn area(p: Point) -> i32 {
+    p.x * p.y
+}

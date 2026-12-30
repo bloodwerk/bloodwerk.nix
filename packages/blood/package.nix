@@ -2,6 +2,7 @@
   lib,
   stdenvNoCC,
   fetchurl,
+  fetchFromGitHub,
   autoPatchelfHook,
   makeWrapper,
   clang,
@@ -9,6 +10,14 @@
 }:
 let
   version = "0.0.28";
+  sourceRev = "c3b7430d145ebedb7248e0b92a86780d14c8c211";
+  sourceHash = "sha256-zrrGGLIhVESmj6Yd/4zyQJtJrrpoHn4gO2+DwNsaMEE=";
+  source = fetchFromGitHub {
+    owner = "anomalyco";
+    repo = "blood";
+    rev = sourceRev;
+    hash = sourceHash;
+  };
   sources = {
     x86_64-linux = {
       arch = "x86_64";
@@ -19,15 +28,15 @@ let
       hash = "sha256-ZXYQ82osCwQUimUfLxMI9Y7zBOEfKZGkt+CtIgfbG84=";
     };
   };
-  source = sources.${stdenvNoCC.hostPlatform.system};
+  binarySource = sources.${stdenvNoCC.hostPlatform.system};
 in
 stdenvNoCC.mkDerivation {
   pname = "blood";
   inherit version;
 
   src = fetchurl {
-    url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-${source.arch}.tar.gz";
-    inherit (source) hash;
+    url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-${binarySource.arch}.tar.gz";
+    inherit (binarySource) hash;
   };
 
   nativeBuildInputs = [
@@ -86,7 +95,15 @@ stdenvNoCC.mkDerivation {
     runHook postInstallCheck
   '';
 
-  passthru.category = "Utilities";
+  passthru = {
+    category = "Utilities";
+    inherit sourceRev source;
+    bloodPackageLockSchema = 1;
+    bloodPackageCacheSchema = 3;
+    bloodPackageGitReceiptDomain = "blood.pkg.git.v3";
+    bloodPackageTagReceiptDomain = "blood.pkg.tag.v1";
+    bloodPackageWorkspaceReceiptDomain = "blood.pkg.ws-member.v2";
+  };
 
   meta = with lib; {
     description = "Blood programming language compiler";

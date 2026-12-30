@@ -142,6 +142,12 @@ jobs:
               raise SystemExit("candidate version is malformed")
           if manifest["release_url"] != f"https://github.com/anomalyco/blood/releases/tag/v{version}":
               raise SystemExit("candidate release URL is unexpected")
+          source_rev = manifest.get("source_rev")
+          source_hash = manifest.get("source_hash")
+          if not isinstance(source_rev, str) or re.fullmatch(r"[0-9a-f]{40}", source_rev) is None:
+              raise SystemExit("candidate source commit is malformed")
+          if not isinstance(source_hash, str) or re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", source_hash) is None:
+              raise SystemExit("candidate source hash is malformed")
           assets = manifest["assets"]
           expected_assets = {
               "x86_64-linux": f"blood-{version}-linux-x86_64.tar.gz",
@@ -165,6 +171,11 @@ jobs:
               raise SystemExit(f"patch changes unexpected paths: {paths!r}")
           subprocess.run(["git", "apply", "--check", str(patch)], check=True)
           subprocess.run(["git", "apply", str(patch)], check=True)
+          package_text = Path("packages/blood/package.nix").read_text()
+          if f'  sourceRev = "{source_rev}";' not in package_text:
+              raise SystemExit("candidate source commit does not match package.nix")
+          if f'  sourceHash = "{source_hash}";' not in package_text:
+              raise SystemExit("candidate source hash does not match package.nix")
           PY
           test "$(git rev-parse HEAD)" = "$BASE_SHA"
           test "$(git diff --name-only)" = packages/blood/package.nix
@@ -177,6 +188,13 @@ jobs:
           cmp packages/blood/package.nix "$RUNNER_TEMP/package-before-format.nix"
           test "$(git diff --name-only)" = packages/blood/package.nix
           git diff --check
+      - name: Build lock-reader and package-builder fixtures
+        run: |
+          nix build --accept-flake-config --show-trace --print-build-logs .#checks.${{ matrix.system }}.blood-lock-reader
+          nix build --accept-flake-config --show-trace --print-build-logs .#checks.${{ matrix.system }}.build-blood-package
+      - name: Build pinned Git dependency fixture
+        if: matrix.system == 'x86_64-linux'
+        run: nix build --accept-flake-config --show-trace --print-build-logs .#bloodwerkChecks.x86_64-linux.git-dependency
       - name: Check flake and build Blood natively
         env:
           BLOOD_SYSTEM: ${{ matrix.system }}

@@ -40,6 +40,21 @@ jobs:
       - name: Run nix flake check
         run: nix flake check --accept-flake-config --show-trace --keep-going --print-build-logs
 
+  blood-git-dependency:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          extra_nix_config: |
+            extra-experimental-features = nix-command flakes
+            accept-flake-config = true
+      - name: Build the pinned Git dependency integration check
+        run: nix build --accept-flake-config --print-build-logs --show-trace .#bloodwerkChecks.x86_64-linux.git-dependency
+
   blood-linux-x86_64:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -52,6 +67,10 @@ jobs:
           extra_nix_config: |
             extra-experimental-features = nix-command flakes
             accept-flake-config = true
+      - name: Build Blood lock reader and package builder checks on x86_64
+        run: |
+          nix build --accept-flake-config --print-build-logs --show-trace .#checks.x86_64-linux.blood-lock-reader
+          nix build --accept-flake-config --print-build-logs --show-trace .#checks.x86_64-linux.build-blood-package
       - name: Build Blood and run native smoke tests
         run: |
           nix build --accept-flake-config --print-build-logs --show-trace .#blood
@@ -70,6 +89,8 @@ jobs:
           extra_nix_config: |
             extra-experimental-features = nix-command flakes
             accept-flake-config = true
+      - name: Build Blood package builder check on ARM64
+        run: nix build --accept-flake-config --print-build-logs --show-trace .#checks.aarch64-linux.build-blood-package
       - name: Build Blood and run native smoke tests
         run: |
           nix build --accept-flake-config --print-build-logs --show-trace .#blood

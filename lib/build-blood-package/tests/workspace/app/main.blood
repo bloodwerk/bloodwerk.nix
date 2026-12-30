@@ -1,0 +1,11 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = shapes.Point { x: 3, y: 4 }
+    std.sys.Stdio.write_out("area=${shapes.area(p)}\n")?
+}
+
+test "area" {
+    let p = shapes.Point { x: 3, y: 4 }
+    assert shapes.area(p) == 12
+}

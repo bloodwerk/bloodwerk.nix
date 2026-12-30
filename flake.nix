@@ -29,12 +29,37 @@
         inherit inputs;
         nixpkgs.config.allowUnfree = true;
       };
-
+      overlay = import ./overlays {
+        packages = blueprintOutputs.packages;
+      };
+      bloodwerkChecks = builtins.listToAttrs (
+        map (system: {
+          name = system;
+          value =
+            if
+              builtins.elem system [
+                "x86_64-linux"
+                "aarch64-linux"
+              ]
+            then
+              let
+                pkgs = import inputs.nixpkgs {
+                  inherit system;
+                  config.allowUnfree = true;
+                  overlays = [ overlay ];
+                };
+              in
+              {
+                git-dependency = import ./nix-tests/build-blood-git-dependency.nix { inherit pkgs; };
+              }
+            else
+              { };
+        }) (import inputs.systems)
+      );
     in
     blueprintOutputs
     // {
-      overlays.default = import ./overlays {
-        packages = blueprintOutputs.packages;
-      };
+      overlays.default = overlay;
+      inherit bloodwerkChecks;
     };
 }

@@ -1,0 +1,14 @@
+namespace library
+
+pub struct Point {
+    x: i32
+    y: i32
+}
+
+pub fn sum(p: Point) -> i32 {
+    p.x + p.y
+}
+
+test "sum coordinates" {
+    assert sum(Point { x: 2, y: 3 }) == 5
+}
