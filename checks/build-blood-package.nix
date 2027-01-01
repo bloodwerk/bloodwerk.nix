@@ -108,7 +108,7 @@ else
     noCacheFailure = pkgs.testers.testBuildFailure (
       pkgs.runCommand "blood-builder-no-cache"
         {
-          nativeBuildInputs = [ blood ];
+          nativeBuildInputs = [ fixtureBlood ];
         }
         ''
           export HOME="$TMPDIR/home"
