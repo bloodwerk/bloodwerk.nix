@@ -76,6 +76,12 @@ jobs:
           nix build --accept-flake-config --print-build-logs --show-trace .#blood
           version=$(nix eval --raw .#packages.x86_64-linux.blood.version)
           bash scripts/smoke-blood.sh "$(readlink -f result)" "$version"
+          nix build --accept-flake-config --print-build-logs --show-trace .#blood_latest
+          latest_version=$(nix eval --raw .#packages.x86_64-linux.blood_latest.version)
+          fixed_version=$(nix eval --raw .#packages.x86_64-linux.blood_0_0_30.version)
+          test "$latest_version" = "$version"
+          test "$fixed_version" = "0.0.30"
+          nix build --accept-flake-config --print-build-logs --show-trace .#blood_0_0_30
 
   blood-linux-aarch64:
     runs-on: ubuntu-24.04-arm
@@ -96,3 +102,9 @@ jobs:
           nix build --accept-flake-config --print-build-logs --show-trace .#blood
           version=$(nix eval --raw .#packages.aarch64-linux.blood.version)
           bash scripts/smoke-blood.sh "$(readlink -f result)" "$version"
+          nix build --accept-flake-config --print-build-logs --show-trace .#blood_latest
+          latest_version=$(nix eval --raw .#packages.aarch64-linux.blood_latest.version)
+          fixed_version=$(nix eval --raw .#packages.aarch64-linux.blood_0_0_30.version)
+          test "$latest_version" = "$version"
+          test "$fixed_version" = "0.0.30"
+          nix build --accept-flake-config --print-build-logs --show-trace .#blood_0_0_30
