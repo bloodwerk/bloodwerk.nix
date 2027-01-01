@@ -6,6 +6,7 @@ let
     version = "0.1.0";
     src = ../lib/build-blood-package/tests/git-dep;
     lockFile = ../lib/build-blood-package/tests/git-dep/package.lock;
+    compiler = import ../lib/blood-test-compiler.nix { inherit pkgs; };
   };
 in
 pkgs.runCommand "blood-build-git-dependency-check"
