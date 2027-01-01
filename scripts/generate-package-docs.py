@@ -41,6 +41,9 @@ def get_all_packages_metadata() -> dict[str, dict[str, str | bool | None]]:
 
 def generate_package_doc(package: str, metadata: dict[str, str | bool | None]) -> str:
     """Generate markdown documentation for a package."""
+    version_parts = package[6:].split("_") if package.startswith("blood_") else []
+    is_versioned_blood = len(version_parts) == 3 and all(part.isdecimal() for part in version_parts)
+    package_directory = "blood" if package in {"blood", "blood_latest"} or is_versioned_blood else package
     lines = []
     description = metadata.get("description", "No description available")
     lines.append("<details>")
@@ -55,15 +58,15 @@ def generate_package_doc(package: str, metadata: dict[str, str | bool | None]) -
 
     lines.append(f"- **Usage**: `nix run .#{package} -- --help`")
     lines.append(
-        f"- **Nix**: [packages/{package}/package.nix](packages/{package}/package.nix)"
+        f"- **Nix**: [packages/{package_directory}/package.nix](packages/{package_directory}/package.nix)"
     )
 
     # Check for package-specific README
-    readme_path = Path(f"packages/{package}/README.md")
+    readme_path = Path(f"packages/{package_directory}/README.md")
     if readme_path.exists():
         lines.append(
-            f"- **Documentation**: See [packages/{package}/README.md]"
-            f"(packages/{package}/README.md) for detailed usage"
+            f"- **Documentation**: See [packages/{package_directory}/README.md]"
+            f"(packages/{package_directory}/README.md) for detailed usage"
         )
 
     lines.append("")
