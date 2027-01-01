@@ -1,7 +1,6 @@
 {
   pkgs,
   system,
-  flake,
   ...
 }:
 
@@ -18,7 +17,7 @@ if !(builtins.elem system supportedSystems) then
 else
   let
     lib = pkgs.lib;
-    blood = flake.packages.${system}.blood;
+    fixtureCommit = "c3b7430d145ebedb7248e0b92a86780d14c8c211";
     reader = import ../lib/build-blood-package/lock.nix { inherit lib; };
     validCommit = "0123456789abcdef0123456789abcdef01234567";
     validHash = "blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -76,13 +75,13 @@ else
   assert parses goodLock;
   assert lib.all (text: !(parses text)) invalidLocks;
   assert (builtins.length external) == 5;
-  assert lib.all (entry: entry.commit == blood.sourceRev) external;
+  assert lib.all (entry: entry.commit == fixtureCommit) external;
   assert lib.elem "tls" http.deps;
   assert lib.elem "tls" tlsIo.deps;
   assert builtins.length tlsEntries == 1;
   assert (builtins.head git).rev == (builtins.head git).commit;
   assert (builtins.head git).allow_ffi;
-  assert (builtins.head stale).commit != blood.sourceRev;
+  assert (builtins.head stale).commit != fixtureCommit;
   pkgs.runCommand "blood-lock-reader-check" { meta.platforms = supportedSystems; } ''
     touch "$out"
   ''
