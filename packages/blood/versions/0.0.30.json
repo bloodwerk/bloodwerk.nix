@@ -1,0 +1,54 @@
+{
+  "channel": "stable",
+  "incompatibilities": [],
+  "llvmMajor": 21,
+  "platforms": {
+    "aarch64-linux": {
+      "capabilities": {
+        "cacheSchemas": [
+          3
+        ],
+        "gitReceiptDomain": "blood.pkg.git.v3",
+        "lockSchemas": [
+          1
+        ],
+        "offlineBuilds": true,
+        "packageBuilder": true,
+        "tagReceiptDomain": "blood.pkg.tag.v1",
+        "workspaceReceiptDomain": "blood.pkg.ws-member.v2"
+      },
+      "hash": "sha256-23VckSod5UFSuhy3vrzAz3JmNWQW308p5lDfO66Wo4c=",
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-arm64.tar.gz"
+    },
+    "x86_64-linux": {
+      "capabilities": {
+        "cacheSchemas": [
+          3
+        ],
+        "gitReceiptDomain": "blood.pkg.git.v3",
+        "lockSchemas": [
+          1
+        ],
+        "offlineBuilds": true,
+        "packageBuilder": true,
+        "tagReceiptDomain": "blood.pkg.tag.v1",
+        "workspaceReceiptDomain": "blood.pkg.ws-member.v2"
+      },
+      "hash": "sha256-Y0cJpd89zqC2kirW1IxCbP6SmH8UV8ShPmeKtJFc8as=",
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz"
+    }
+  },
+  "provenance": {
+    "checksumFile": "SHA256SUMS.txt",
+    "releaseUrl": "https://github.com/anomalyco/blood/releases/tag/v0.0.30",
+    "sourceIdentity": "GitHub tag resolved to immutable commit; source archive version/schema checked; unpacked tree hashed with Nix",
+    "tag": "v0.0.30"
+  },
+  "schemaVersion": 1,
+  "source": {
+    "hash": "sha256-mNEDNGkjpdnr6GSf2+1aE/WUVuHYuYtnAm8KtZ4uTrk=",
+    "rev": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+  },
+  "tag": "v0.0.30",
+  "version": "0.0.30"
+}

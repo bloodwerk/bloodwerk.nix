@@ -1,7 +1,11 @@
-{ pkgs, release }:
+{
+  pkgs,
+  release,
+  callPackage ? pkgs.callPackage,
+}:
 let
   llvmPackages = pkgs.${"llvmPackages_${toString release.llvmMajor}"};
 in
-pkgs.callPackage ./package.nix {
+callPackage ./package.nix {
   inherit release llvmPackages;
 }

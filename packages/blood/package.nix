@@ -11,27 +11,25 @@
   release,
 }:
 let
-  inherit (release)
-    version
-    sourceRev
-    sourceHash
-    sources
-    ;
+  inherit (release) version;
+  sourceRev = release.source.rev;
+  sourceHash = release.source.hash;
+  system = stdenvNoCC.hostPlatform.system;
+  binarySource = release.platforms.${system};
+  capabilities = binarySource.capabilities;
   source = fetchFromGitHub {
     owner = "anomalyco";
     repo = "blood";
     rev = sourceRev;
     hash = sourceHash;
   };
-  binarySource = sources.${stdenvNoCC.hostPlatform.system};
 in
 stdenvNoCC.mkDerivation {
   pname = "blood";
   inherit version;
 
   src = fetchurl {
-    url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-${binarySource.arch}.tar.gz";
-    inherit (binarySource) hash;
+    inherit (binarySource) url hash;
   };
 
   nativeBuildInputs = [
@@ -94,14 +92,22 @@ stdenvNoCC.mkDerivation {
 
   passthru = {
     category = "Utilities";
-    inherit sourceRev source;
-    inherit (release)
-      bloodPackageLockSchema
-      bloodPackageCacheSchema
-      bloodPackageGitReceiptDomain
-      bloodPackageTagReceiptDomain
-      bloodPackageWorkspaceReceiptDomain
+    inherit
+      sourceRev
+      source
+      release
+      capabilities
       ;
+    bloodPackageLockSchema =
+      if capabilities.packageBuilder then builtins.head capabilities.lockSchemas else null;
+    bloodPackageCacheSchema =
+      if capabilities.packageBuilder then builtins.head capabilities.cacheSchemas else null;
+    bloodPackageGitReceiptDomain =
+      if capabilities.packageBuilder then capabilities.gitReceiptDomain else "";
+    bloodPackageTagReceiptDomain =
+      if capabilities.packageBuilder then capabilities.tagReceiptDomain else "";
+    bloodPackageWorkspaceReceiptDomain =
+      if capabilities.packageBuilder then capabilities.workspaceReceiptDomain else "";
   };
 
   meta = with lib; {
@@ -110,7 +116,7 @@ stdenvNoCC.mkDerivation {
     changelog = "https://github.com/anomalyco/blood/releases/tag/v${version}";
     license = licenses.mit;
     sourceProvenance = with sourceTypes; [ binaryNativeCode ];
-    platforms = builtins.attrNames sources;
+    platforms = builtins.attrNames release.platforms;
     mainProgram = "blood";
   };
 }

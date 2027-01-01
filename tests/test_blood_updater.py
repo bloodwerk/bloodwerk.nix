@@ -1,102 +1,132 @@
-"""Fixture-based tests for the Blood release updater."""
+"""Offline tests for Blood registry validation and release updates."""
 
 from __future__ import annotations
 
 import base64
-import base64
 import hashlib
 import io
-import subprocess
-import tarfile
+import json
 import tempfile
+import tarfile
 import unittest
-from collections.abc import Callable
 from http.client import HTTPMessage
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+from scripts.blood_registry import (
+    RegistryError,
+    canonical_json,
+    host_versions,
+    load_registry,
+    strict_json_loads,
+    validate_manifest,
+    version_tuple,
+)
+from scripts.updater import blood as updater
 from scripts.updater.blood import (
-    RELEASES,
     UpdateError,
     _fetch,
-    fetch_release,
+    fetch_release_page,
     fetch_source_identity,
+    list_releases,
     nix_unpack_hash,
-    package_source_metadata,
-    prepare_update,
+    prepare_candidate,
     release_version,
-    run_update,
+    resolve_tag_commit,
     run_registry_update,
-    _baseline_package_text,
-    _record_from_proposal,
-    _render_release_nix,
-    validate_changed_files,
-    validate_compiler_source,
-    version_tuple,
+    verify_all_registry,
 )
 from scripts.updater.hash import hex_to_sri
 
-SYSTEM_SUFFIXES = {
-    "x86_64-linux": "linux-x86_64",
-    "aarch64-linux": "linux-arm64",
-}
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = ROOT / "packages/blood/schema.json"
+SYSTEM_SUFFIXES = {"x86_64-linux": "linux-x86_64", "aarch64-linux": "linux-arm64"}
+OLD_DIGESTS = {"x86_64-linux": "1" * 64, "aarch64-linux": "2" * 64}
+NEW_DIGESTS = {"x86_64-linux": "3" * 64, "aarch64-linux": "4" * 64}
+OLD_REV = "a" * 40
+OLD_HASH = "sha256-" + base64.b64encode(b"\x05" * 32).decode()
+NEW_REV = "b" * 40
+NEW_HASH = "sha256-" + base64.b64encode(b"\x06" * 32).decode()
 
 
 def sri(digest: str) -> str:
-    return "sha256-" + base64.b64encode(bytes.fromhex(digest)).decode("ascii")
+    return hex_to_sri(digest)
 
 
-OLD_SOURCE_REV = "5" * 40
-OLD_SOURCE_HASH = sri("6" * 64)
-NEW_SOURCE_REV = "7" * 40
-NEW_SOURCE_HASH = sri("8" * 64)
+def capabilities(enabled: bool = True) -> dict[str, Any]:
+    if not enabled:
+        return {
+            "packageBuilder": False,
+            "offlineBuilds": False,
+            "lockSchemas": [],
+            "cacheSchemas": [],
+            "gitReceiptDomain": "",
+            "tagReceiptDomain": "",
+            "workspaceReceiptDomain": "",
+        }
+    return {
+        "packageBuilder": True,
+        "offlineBuilds": True,
+        "lockSchemas": [1],
+        "cacheSchemas": [3],
+        "gitReceiptDomain": "blood.pkg.git.v3",
+        "tagReceiptDomain": "blood.pkg.tag.v1",
+        "workspaceReceiptDomain": "blood.pkg.ws-member.v2",
+    }
 
 
-def package_text(
+def manifest(
     version: str,
-    digests: dict[str, str],
-    source_rev: str = OLD_SOURCE_REV,
-    source_hash: str = OLD_SOURCE_HASH,
-) -> str:
-    return f'''{{
-  lib,
-  stdenvNoCC,
-  fetchurl,
-  autoPatchelfHook,
-}}:
-let
-  version = "{version}";
-  sourceRev = "{source_rev}";
-  sourceHash = "{source_hash}";
-  sources = {{
-    x86_64-linux = {{
-      arch = "x86_64";
-      hash = "{sri(digests["x86_64-linux"])}";
-    }};
-    aarch64-linux = {{
-      arch = "arm64";
-      hash = "{sri(digests["aarch64-linux"])}";
-    }};
-  }};
-  source = sources.x86_64-linux;
-in
-stdenvNoCC.mkDerivation {{
-  pname = "blood";
-  passthru = {{
-    bloodPackageLockSchema = 1;
-    bloodPackageCacheSchema = 3;
-    bloodPackageGitReceiptDomain = "blood.pkg.git.v3";
-    bloodPackageTagReceiptDomain = "blood.pkg.tag.v1";
-    bloodPackageWorkspaceReceiptDomain = "blood.pkg.ws-member.v2";
-  }};
-}}
-'''
+    digests: dict[str, str] | None = None,
+    *,
+    rev: str = OLD_REV,
+    source_hash: str = OLD_HASH,
+    builder: bool = True,
+    platforms: tuple[str, ...] = ("x86_64-linux", "aarch64-linux"),
+) -> dict[str, Any]:
+    digests = digests or OLD_DIGESTS
+    platforms_data: dict[str, Any] = {}
+    for system in platforms:
+        suffix = SYSTEM_SUFFIXES[system]
+        platforms_data[system] = {
+            "url": f"https://github.com/anomalyco/blood/releases/download/v{version}/blood-{version}-{suffix}.tar.gz",
+            "hash": sri(digests[system]),
+            "capabilities": capabilities(builder),
+        }
+    return {
+        "schemaVersion": 1,
+        "version": version,
+        "tag": f"v{version}",
+        "channel": "stable",
+        "source": {"rev": rev, "hash": source_hash},
+        "platforms": platforms_data,
+        "incompatibilities": [],
+        "llvmMajor": 21,
+        "provenance": {
+            "releaseUrl": f"https://github.com/anomalyco/blood/releases/tag/v{version}",
+            "tag": f"v{version}",
+            "checksumFile": "SHA256SUMS.txt",
+            "sourceIdentity": "test fixture",
+        },
+    }
+
+
+def write_registry(root: Path, manifests: list[dict[str, Any]]) -> Path:
+    versions_dir = root / "versions"
+    versions_dir.mkdir()
+    (versions_dir / "schema.json").write_bytes(SCHEMA.read_bytes())
+    for item in manifests:
+        validated = validate_manifest(item, f"{item['version']}.json")
+        (versions_dir / f"{item['version']}.json").write_text(
+            canonical_json(validated), encoding="utf-8"
+        )
+    return versions_dir
 
 
 def source_archive(
-    version: str = "0.0.10",
+    version: str = "0.0.26",
     lock_schema: int = 1,
     git_domain: str = "blood.pkg.git.v3",
     tag_domain: str = "blood.pkg.tag.v1",
@@ -150,54 +180,49 @@ def release_record(
     draft: bool = False,
     prerelease: bool = False,
     omit_checksum: str | None = None,
+    omit_asset: str | None = None,
     duplicate_asset: str | None = None,
     api_override: dict[str, str] | None = None,
     checksum_text: bytes | None = None,
 ) -> tuple[dict[str, Any], bytes, dict[str, str]]:
     tag = f"v{version}"
+    present = [system for system in SYSTEM_SUFFIXES if system != omit_asset]
     checksums = checksum_text or "".join(
         f"{digests[system]}  blood-{version}-{suffix}.tar.gz\n"
         for system, suffix in SYSTEM_SUFFIXES.items()
-        if system != omit_checksum
+        if system != omit_checksum and system != omit_asset
     ).encode("utf-8")
-    assets: list[dict[str, Any]] = []
-    sums_url = (
-        f"https://github.com/anomalyco/blood/releases/download/{tag}/SHA256SUMS.txt"
-    )
-    assets.append(
+    sums_url = f"https://github.com/anomalyco/blood/releases/download/{tag}/SHA256SUMS.txt"
+    assets: list[dict[str, Any]] = [
         {
             "name": "SHA256SUMS.txt",
             "browser_download_url": sums_url,
             "digest": f"sha256:{hashlib.sha256(checksums).hexdigest()}",
         }
-    )
-    urls: dict[str, str] = {}
-    for system, suffix in SYSTEM_SUFFIXES.items():
+    ]
+    for system in present:
+        suffix = SYSTEM_SUFFIXES[system]
         name = f"blood-{version}-{suffix}.tar.gz"
         url = f"https://github.com/anomalyco/blood/releases/download/{tag}/{name}"
-        urls[url] = digests[system]
-        assets.append(
-            {
-                "name": name,
-                "browser_download_url": url,
-                "digest": f"sha256:{(api_override or {}).get(name, digests[system])}",
-            }
-        )
+        asset = {
+            "name": name,
+            "browser_download_url": url,
+            "digest": f"sha256:{(api_override or {}).get(name, digests[system])}",
+        }
+        assets.append(asset)
         if name == duplicate_asset:
-            assets.append(assets[-1].copy())
+            assets.append(asset.copy())
     record: dict[str, Any] = {
         "tag_name": tag,
         "draft": draft,
         "prerelease": prerelease,
-        "html_url": f"{RELEASES}/tag/{tag}",
+        "html_url": f"https://github.com/anomalyco/blood/releases/tag/{tag}",
         "assets": assets,
     }
-    return record, checksums, urls
+    return record, checksums, {a["browser_download_url"]: digests[sys] for sys in present for a in assets if a["name"].endswith(f"{SYSTEM_SUFFIXES[sys]}.tar.gz")}
 
 
-def fake_fetchers(
-    checksums: bytes, digests: dict[str, str]
-) -> tuple[Callable[[str], bytes], Callable[[str], str]]:
+def fake_fetchers(checksums: bytes, digests: dict[str, str]):
     def read_asset(url: str) -> bytes:
         if url.endswith("/SHA256SUMS.txt"):
             return checksums
@@ -212,187 +237,239 @@ def fake_fetchers(
     return read_asset, hash_asset
 
 
-class BloodUpdaterTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.old = {
-            "x86_64-linux": "1" * 64,
-            "aarch64-linux": "2" * 64,
+class RegistryValidationTests(unittest.TestCase):
+    def test_duplicate_json_key_is_rejected(self) -> None:
+        with self.assertRaisesRegex(RegistryError, "duplicate JSON key"):
+            strict_json_loads('{"version":"0.0.1","version":"0.0.2"}')
+
+    def test_numeric_ordering(self) -> None:
+        self.assertLess(version_tuple("0.0.25"), version_tuple("0.0.26"))
+        self.assertLess(version_tuple("0.0.26"), version_tuple("0.1.0"))
+        self.assertLess(version_tuple("0.9.99"), version_tuple("0.10.0"))
+        ordered = sorted(["0.1.0", "0.0.26", "0.0.25"], key=version_tuple)
+        self.assertEqual(ordered, ["0.0.25", "0.0.26", "0.1.0"])
+
+    def test_valid_manifest_roundtrips(self) -> None:
+        validated = validate_manifest(manifest("0.0.25"), "0.0.25.json")
+        self.assertEqual(validated["version"], "0.0.25")
+
+    def test_manifest_rejects_invalid_versions_filenames_and_paths(self) -> None:
+        for version in ("0.00.1", "0.0.1-rc1", "0.0", "0.0.1.2", "0.0.1/evil", "../0.0.1"):
+            item = manifest("0.0.25")
+            item["version"] = version
+            with self.subTest(version=version), self.assertRaises(RegistryError):
+                validate_manifest(item)
+        with self.assertRaisesRegex(RegistryError, "does not match version"):
+            validate_manifest(manifest("0.0.25"), "0.0.26.json")
+
+    def test_manifest_rejects_unknown_fields_and_bad_schema(self) -> None:
+        item = manifest("0.0.25")
+        item["unknown"] = True
+        with self.assertRaisesRegex(RegistryError, "unknown fields"):
+            validate_manifest(item)
+        for schema in (2, True, "1"):
+            item = manifest("0.0.25")
+            item["schemaVersion"] = schema
+            with self.assertRaises(RegistryError):
+                validate_manifest(item)
+
+    def test_manifest_rejects_bad_tags_source_and_hashes(self) -> None:
+        cases: list[tuple[str, Any]] = [
+            ("tag", "1.2.3"),
+            ("channel", "beta"),
+            ("llvmMajor", 0),
+        ]
+        for key, value in cases:
+            item = manifest("0.0.25")
+            item[key] = value
+            with self.subTest(key=key), self.assertRaises(RegistryError):
+                validate_manifest(item)
+        item = manifest("0.0.25")
+        item["source"]["rev"] = "abc"
+        with self.assertRaises(RegistryError):
+            validate_manifest(item)
+        item = manifest("0.0.25")
+        item["source"]["hash"] = "sha256-short"
+        with self.assertRaises(RegistryError):
+            validate_manifest(item)
+        item = manifest("0.0.25")
+        item["platforms"]["x86_64-linux"]["hash"] = "not-sri"
+        with self.assertRaises(RegistryError):
+            validate_manifest(item)
+
+    def test_manifest_requires_official_asset_origin_and_known_system(self) -> None:
+        item = manifest("0.0.25")
+        item["platforms"]["x86_64-linux"]["url"] = "https://evil.example/blood.tar.gz"
+        with self.assertRaisesRegex(RegistryError, "official release asset"):
+            validate_manifest(item)
+        item = manifest("0.0.25")
+        item["platforms"]["x86_64-darwin"] = item["platforms"].pop("x86_64-linux")
+        with self.assertRaisesRegex(RegistryError, "unknown or unsupported"):
+            validate_manifest(item)
+        item = manifest("0.0.25")
+        item["platforms"] = {}
+        with self.assertRaisesRegex(RegistryError, "non-empty"):
+            validate_manifest(item)
+
+    def test_capabilities_default_unsupported_and_reject_implications(self) -> None:
+        item = manifest("0.0.25")
+        item["platforms"]["x86_64-linux"]["capabilities"] = {}
+        validated = validate_manifest(item)
+        caps = validated["platforms"]["x86_64-linux"]["capabilities"]
+        self.assertFalse(caps["packageBuilder"])
+        self.assertFalse(caps["offlineBuilds"])
+        self.assertEqual(caps["lockSchemas"], [])
+
+        item = manifest("0.0.25")
+        item["platforms"]["x86_64-linux"]["capabilities"] = {
+            "packageBuilder": False,
+            "offlineBuilds": True,
         }
-        self.new = {
-            "x86_64-linux": "3" * 64,
-            "aarch64-linux": "4" * 64,
-        }
-        self.current_text = package_text("0.0.9", self.old)
-        self.source_identity_patch = patch(
-            "scripts.updater.blood.fetch_source_identity",
-            side_effect=self.source_identity_for_test,
-        )
-        self.source_identity_patch.start()
-        self.addCleanup(self.source_identity_patch.stop)
+        with self.assertRaisesRegex(RegistryError, "requires packageBuilder"):
+            validate_manifest(item)
 
-    def source_identity_for_test(self, tag: str) -> tuple[str, str]:
-        if tag == "v0.0.9":
-            return OLD_SOURCE_REV, OLD_SOURCE_HASH
-        return NEW_SOURCE_REV, NEW_SOURCE_HASH
+    def test_invalid_schema_identifiers_and_domains_are_rejected(self) -> None:
+        for key, value in [
+            ("lockSchemas", [2]),
+            ("cacheSchemas", [99]),
+            ("lockSchemas", [True]),
+            ("gitReceiptDomain", "blood.pkg.git.v4"),
+            ("tagReceiptDomain", "blood.pkg.tag.v2"),
+            ("workspaceReceiptDomain", "blood.pkg.ws-member.v3"),
+        ]:
+            item = manifest("0.0.25")
+            item["platforms"]["x86_64-linux"]["capabilities"][key] = value
+            with self.subTest(key=key), self.assertRaises(RegistryError):
+                validate_manifest(item)
 
-    def test_numeric_version_ordering(self) -> None:
-        self.assertLess(version_tuple("0.0.9"), version_tuple("0.0.10"))
-        self.assertGreater(version_tuple("0.10.0"), version_tuple("0.9.99"))
+    def test_manifest_directory_rejects_unexpected_files_and_empty_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            versions = root / "versions"
+            versions.mkdir()
+            (versions / "schema.json").write_text("{}", encoding="utf-8")
+            (versions / "README.md").write_text("not a manifest", encoding="utf-8")
+            with self.assertRaisesRegex(RegistryError, "unexpected file"):
+                load_registry(versions)
+            (versions / "README.md").unlink()
+            with self.assertRaisesRegex(RegistryError, "no releases"):
+                load_registry(versions)
 
+    def test_host_filtering_and_latest_per_platform(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            versions = write_registry(Path(directory), [manifest("0.0.25", platforms=("x86_64-linux",))])
+            registry = load_registry(versions)
+            self.assertEqual(host_versions(registry, "x86_64-linux"), ["0.0.25"])
+            self.assertEqual(host_versions(registry, "aarch64-linux"), [])
+            (versions / "0.0.26.json").write_text(
+                canonical_json(manifest("0.0.26", NEW_DIGESTS, platforms=("aarch64-linux",), builder=False)),
+                encoding="utf-8",
+            )
+            registry = load_registry(versions)
+            self.assertEqual(host_versions(registry, "x86_64-linux"), ["0.0.25"])
+            self.assertEqual(host_versions(registry, "aarch64-linux"), ["0.0.26"])
+            self.assertEqual(registry["latest"], "0.0.26")
+
+    def test_committed_registry_validates_offline(self) -> None:
+        registry = load_registry(ROOT / "packages/blood/versions")
+        self.assertEqual(registry["latest"], "0.0.30")
+        self.assertEqual(registry["ordered"], ["0.0.28", "0.0.29", "0.0.30"])
+
+    def test_canonical_serialization_is_deterministic(self) -> None:
+        item = manifest("0.0.25")
+        first = canonical_json(item)
+        second = canonical_json(json.loads(first))
+        self.assertEqual(first, second)
+        self.assertEqual(first, first.strip() + "\n")
+
+
+class SourceAndNetworkTests(unittest.TestCase):
     def test_source_archive_validates_compiler_and_cache_schemas(self) -> None:
-        validate_compiler_source(source_archive(), "0.0.10")
+        validated = updater.validate_compiler_source(source_archive(), "0.0.26")
+        self.assertTrue(validated["packageBuilder"])
         with self.assertRaisesRegex(UpdateError, "source version"):
-            validate_compiler_source(source_archive("0.0.9"), "0.0.10")
-        with self.assertRaisesRegex(UpdateError, "package.lock schema 2"):
-            validate_compiler_source(source_archive(lock_schema=2), "0.0.10")
+            updater.validate_compiler_source(source_archive("0.0.25"), "0.0.26")
+        with self.assertRaisesRegex(UpdateError, "schema 2"):
+            updater.validate_compiler_source(source_archive(lock_schema=2), "0.0.26")
         with self.assertRaisesRegex(UpdateError, "Git package-cache receipt"):
-            validate_compiler_source(
-                source_archive(git_domain="blood.pkg.git.v4"), "0.0.10"
-            )
+            updater.validate_compiler_source(source_archive(git_domain="blood.pkg.git.v4"), "0.0.26")
         with self.assertRaisesRegex(UpdateError, "package tag receipt"):
-            validate_compiler_source(
-                source_archive(tag_domain="blood.pkg.tag.v2"), "0.0.10"
-            )
+            updater.validate_compiler_source(source_archive(tag_domain="blood.pkg.tag.v2"), "0.0.26")
         with self.assertRaisesRegex(UpdateError, "workspace package-cache receipt"):
-            validate_compiler_source(
-                source_archive(workspace_domain="blood.pkg.ws-member.v3"), "0.0.10"
-            )
+            updater.validate_compiler_source(source_archive(workspace_domain="blood.pkg.ws-member.v3"), "0.0.26")
 
-    def test_source_identity_fetch_checks_archive_before_hashing(self) -> None:
+    def test_source_archive_path_traversal_is_rejected(self) -> None:
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as archive:
+            member = tarfile.TarInfo("../evil")
+            member.size = 1
+            archive.addfile(member, io.BytesIO(b"x"))
+        with self.assertRaisesRegex(UpdateError, "unsafe path"):
+            updater.validate_compiler_source(output.getvalue(), "0.0.26")
+
+    def test_source_identity_checks_archive_before_hashing(self) -> None:
         archive = source_archive()
         with (
-            patch("scripts.updater.blood.fetch_json", return_value={"sha": "a" * 40}),
+            patch("scripts.updater.blood.resolve_tag_commit", return_value="a" * 40),
             patch("scripts.updater.blood._fetch", return_value=archive) as fetch,
-            patch(
-                "scripts.updater.blood.nix_unpack_hash", return_value=NEW_SOURCE_HASH
-            ) as hash_source,
+            patch("scripts.updater.blood.nix_unpack_hash", return_value=NEW_HASH) as hash_source,
         ):
-            self.assertEqual(
-                fetch_source_identity("v0.0.10"), ("a" * 40, NEW_SOURCE_HASH)
-            )
+            self.assertEqual(fetch_source_identity("v0.0.26"), ("a" * 40, NEW_HASH))
         fetch.assert_called_once()
         hash_source.assert_called_once_with(archive)
 
-    def test_source_identity_requires_upstream_commit_sha(self) -> None:
-        with (
-            patch("scripts.updater.blood.fetch_json", return_value={}),
-            patch("scripts.updater.blood._fetch") as fetch,
-        ):
-            with self.assertRaisesRegex(UpdateError, "invalid Blood source commit"):
-                fetch_source_identity("v0.0.10")
-        fetch.assert_not_called()
-
     def test_source_identity_rejects_incompatible_archive_before_hashing(self) -> None:
         with (
-            patch("scripts.updater.blood.fetch_json", return_value={"sha": "a" * 40}),
-            patch(
-                "scripts.updater.blood._fetch",
-                return_value=source_archive(lock_schema=2),
-            ),
+            patch("scripts.updater.blood.resolve_tag_commit", return_value="a" * 40),
+            patch("scripts.updater.blood._fetch", return_value=source_archive(lock_schema=2)),
             patch("scripts.updater.blood.nix_unpack_hash") as hash_source,
         ):
-            with self.assertRaisesRegex(UpdateError, "package.lock schema 2"):
-                fetch_source_identity("v0.0.10")
+            with self.assertRaisesRegex(UpdateError, "schema 2"):
+                fetch_source_identity("v0.0.26")
         hash_source.assert_not_called()
+
+    def test_annotated_tag_resolves_through_tag_object(self) -> None:
+        responses = [
+            {"object": {"type": "tag", "sha": "1" * 40}},
+            {"object": {"type": "commit", "sha": "2" * 40}},
+        ]
+        with patch("scripts.updater.blood.fetch_json", side_effect=responses) as fetch:
+            self.assertEqual(resolve_tag_commit("v0.0.26"), "2" * 40)
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_lightweight_tag_returns_commit(self) -> None:
+        with patch(
+            "scripts.updater.blood.fetch_json",
+            return_value={"object": {"type": "commit", "sha": "3" * 40}},
+        ):
+            self.assertEqual(resolve_tag_commit("v0.0.26"), "3" * 40)
+
+    def test_tag_to_non_commit_is_rejected(self) -> None:
+        with patch(
+            "scripts.updater.blood.fetch_json",
+            return_value={"object": {"type": "blob", "sha": "3" * 40}},
+        ):
+            with self.assertRaisesRegex(UpdateError, "does not resolve to a commit"):
+                resolve_tag_commit("v0.0.26")
 
     def test_nix_source_hash_uses_unpacked_sha256_and_converts_to_sri(self) -> None:
         completed = [
-            subprocess.CompletedProcess([], 0, stdout="0" * 52 + "\n", stderr=""),
-            subprocess.CompletedProcess(
-                [], 0, stdout=NEW_SOURCE_HASH + "\n", stderr=""
-            ),
+            __import__("subprocess").CompletedProcess([], 0, stdout="0" * 52 + "\n", stderr=""),
+            __import__("subprocess").CompletedProcess([], 0, stdout=NEW_HASH + "\n", stderr=""),
         ]
         with (
             patch("scripts.updater.blood.shutil.which", return_value="/nix"),
             patch("scripts.updater.blood.subprocess.run", side_effect=completed) as run,
         ):
-            self.assertEqual(nix_unpack_hash(b"archive bytes"), NEW_SOURCE_HASH)
-        self.assertEqual(
-            run.call_args_list[0].args[0][:3],
-            ["nix-prefetch-url", "--unpack", "--type"],
-        )
+            self.assertEqual(nix_unpack_hash(b"archive bytes"), NEW_HASH)
+        self.assertEqual(run.call_args_list[0].args[0][:3], ["nix-prefetch-url", "--unpack", "--type"])
         self.assertEqual(run.call_args_list[1].args[0][1:3], ["hash", "convert"])
 
-    def test_package_source_metadata_rejects_unsupported_cache_schema(self) -> None:
-        changed = self.current_text.replace(
-            "bloodPackageCacheSchema = 3;", "bloodPackageCacheSchema = 4;"
-        )
-        with self.assertRaisesRegex(UpdateError, "bloodPackageCacheSchema 4"):
-            package_source_metadata(changed)
-        with self.assertRaisesRegex(UpdateError, "sourceRev"):
-            package_source_metadata(
-                self.current_text.replace("sourceRev =", "sourceRevision =")
-            )
-
-    def test_same_tag_source_identity_mutation_fails_closed(self) -> None:
-        record, checksums, _ = release_record("0.0.9", self.old)
-        with self.assertRaisesRegex(
-            UpdateError, "same-tag integrity anomaly for Blood source"
-        ):
-            prepare_update(
-                self.current_text,
-                record,
-                read_asset=lambda _: checksums,
-                hash_asset=lambda _: "",
-                source_identity=lambda _: (NEW_SOURCE_REV, NEW_SOURCE_HASH),
-            )
-
     def test_strict_release_tags(self) -> None:
-        self.assertEqual(release_version("v0.0.10"), "0.0.10")
-        for invalid in ("0.0.10", "v0.0.10-rc1", "v0.0", "v1.2.3.4", "v1.2.3/evil"):
+        self.assertEqual(release_version("v0.0.26"), "0.0.26")
+        for invalid in ("0.0.26", "v0.0.26-rc1", "v0.0", "v1.2.3.4", "v01.2.3", "v1.2.3/evil"):
             with self.subTest(tag=invalid), self.assertRaises(UpdateError):
                 release_version(invalid)
-
-    def test_draft_and_prerelease_are_rejected(self) -> None:
-        for draft, prerelease in ((True, False), (False, True)):
-            record, checksums, _ = release_record(
-                "0.0.10", self.new, draft=draft, prerelease=prerelease
-            )
-            with (
-                self.subTest(draft=draft, prerelease=prerelease),
-                self.assertRaises(UpdateError),
-            ):
-                prepare_update(
-                    self.current_text,
-                    record,
-                    read_asset=lambda _: checksums,
-                    hash_asset=lambda _: "",
-                )
-
-    def test_missing_and_duplicate_assets_are_rejected(self) -> None:
-        record, checksums, _ = release_record("0.0.10", self.new)
-        record["assets"] = [
-            asset for asset in record["assets"] if asset["name"] != "SHA256SUMS.txt"
-        ]
-        with self.assertRaisesRegex(UpdateError, "exactly one"):
-            prepare_update(
-                self.current_text,
-                record,
-                read_asset=lambda _: checksums,
-                hash_asset=lambda _: "",
-            )
-
-        record, checksums, _ = release_record(
-            "0.0.10", self.new, duplicate_asset="blood-0.0.10-linux-arm64.tar.gz"
-        )
-        with self.assertRaisesRegex(UpdateError, "exactly one"):
-            prepare_update(
-                self.current_text,
-                record,
-                read_asset=lambda _: checksums,
-                hash_asset=lambda _: "",
-            )
-
-    def test_malformed_asset_name_is_rejected(self) -> None:
-        record, checksums, _ = release_record("0.0.10", self.new)
-        record["assets"][1]["name"] = None
-        with self.assertRaisesRegex(UpdateError, "malformed asset name"):
-            prepare_update(
-                self.current_text,
-                record,
-                read_asset=lambda _: checksums,
-                hash_asset=lambda _: "",
-            )
 
     def test_asset_fetch_rejects_unexpected_ports_and_credentials(self) -> None:
         for url in (
@@ -403,243 +480,27 @@ class BloodUpdaterTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(UpdateError):
                 _fetch(url, api=False)
 
-    def test_unexpected_asset_url_is_rejected(self) -> None:
-        record, checksums, _ = release_record("0.0.10", self.new)
-        assets = record["assets"]
-        assets[1]["browser_download_url"] = "https://evil.example/blood.tar.gz"
-        with self.assertRaisesRegex(UpdateError, "unexpected download URL"):
-            prepare_update(
-                self.current_text,
-                record,
-                read_asset=lambda _: checksums,
-                hash_asset=lambda _: "",
-            )
-
-    def test_checksum_file_malformed_or_missing_entry_is_rejected(self) -> None:
-        malformed = b"not-a-checksum\n"
-        record, _, _ = release_record("0.0.10", self.new, checksum_text=malformed)
-        with self.assertRaisesRegex(UpdateError, "malformed"):
-            prepare_update(
-                self.current_text,
-                record,
-                read_asset=lambda _: malformed,
-                hash_asset=lambda _: "",
-            )
-
-        record, checksums, _ = release_record(
-            "0.0.10", self.new, omit_checksum="aarch64-linux"
-        )
-        read_asset, hash_asset = fake_fetchers(checksums, self.new)
-        with self.assertRaisesRegex(UpdateError, "has no entry"):
-            prepare_update(
-                self.current_text, record, read_asset=read_asset, hash_asset=hash_asset
-            )
-
-    def test_duplicate_checksum_entries_are_rejected(self) -> None:
-        line = f"{self.new['x86_64-linux']}  blood-0.0.10-linux-x86_64.tar.gz\n"
-        sums = (
-            line
-            + line
-            + f"{self.new['aarch64-linux']}  blood-0.0.10-linux-arm64.tar.gz\n"
-        ).encode()
-        record, _, _ = release_record("0.0.10", self.new, checksum_text=sums)
-        with self.assertRaisesRegex(UpdateError, "duplicate checksum"):
-            prepare_update(
-                self.current_text,
-                record,
-                read_asset=lambda _: sums,
-                hash_asset=lambda _: "",
-            )
-
-    def test_api_digest_must_match_checksum_file(self) -> None:
-        changed = "f" * 64
-        name = "blood-0.0.10-linux-arm64.tar.gz"
-        record, checksums, _ = release_record(
-            "0.0.10", self.new, api_override={name: changed}
-        )
-        read_asset, hash_asset = fake_fetchers(checksums, self.new)
-        with self.assertRaisesRegex(UpdateError, "API digest disagrees"):
-            prepare_update(
-                self.current_text, record, read_asset=read_asset, hash_asset=hash_asset
-            )
-
-    def test_checksum_file_must_match_its_api_digest(self) -> None:
-        record, checksums, _ = release_record("0.0.10", self.new)
-        record["assets"][0]["digest"] = "sha256:" + "f" * 64
-        with self.assertRaisesRegex(UpdateError, "SHA256SUMS.txt does not match"):
-            prepare_update(
-                self.current_text,
-                record,
-                read_asset=lambda _: checksums,
-                hash_asset=lambda _: "",
-            )
-
-    def test_archive_hashes_are_independently_verified(self) -> None:
-        record, checksums, _ = release_record("0.0.10", self.new)
-        read_asset, _ = fake_fetchers(checksums, self.new)
-        with self.assertRaisesRegex(UpdateError, "downloaded archive SHA-256"):
-            prepare_update(
-                self.current_text,
-                record,
-                read_asset=read_asset,
-                hash_asset=lambda _: "f" * 64,
-            )
-
-    def test_hex_to_sri_uses_raw_digest_bytes(self) -> None:
-        digest = "00" * 32
-        expected = "sha256-" + base64.b64encode(bytes.fromhex(digest)).decode("ascii")
-        self.assertEqual(hex_to_sri(digest), expected)
-
-    def test_same_tag_asset_mutation_fails_closed(self) -> None:
-        changed = {"x86_64-linux": "a" * 64, "aarch64-linux": self.old["aarch64-linux"]}
-        record, checksums, _ = release_record("0.0.9", changed)
-        with self.assertRaisesRegex(UpdateError, "same-tag integrity anomaly"):
-            prepare_update(
-                package_text("0.0.9", self.old),
-                record,
-                read_asset=lambda _: checksums,
-                hash_asset=lambda _: "",
-            )
-
-    def test_same_tag_unchanged_is_a_noop(self) -> None:
-        record, checksums, _ = release_record("0.0.9", self.old)
-        read_asset, _ = fake_fetchers(checksums, self.old)
-        proposal = prepare_update(
-            package_text("0.0.9", self.old),
-            record,
-            read_asset=read_asset,
-            hash_asset=lambda _: self.fail(
-                "API digests make another archive download unnecessary"
-            ),
-        )
-        self.assertEqual(proposal.status, "no-update")
-        self.assertEqual(proposal.updated_text, package_text("0.0.9", self.old))
-
-    def test_dry_run_shows_both_hash_changes_without_writing(self) -> None:
-        record, checksums, _ = release_record("0.0.10", self.new)
-        read_asset, hash_asset = fake_fetchers(checksums, self.new)
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "package.nix"
-            path.write_text(self.current_text, encoding="utf-8")
-            result = run_update(
-                "dry-run",
-                path,
-                None,
-                release_fetcher=lambda _: record,
-                read_asset=read_asset,
-                hash_asset=hash_asset,
-            )
-            self.assertEqual(path.read_text(encoding="utf-8"), self.current_text)
-        self.assertEqual(result["status"], "update-available")
-        self.assertEqual(result["source_rev"], NEW_SOURCE_REV)
-        self.assertEqual(result["source_hash"], NEW_SOURCE_HASH)
-        self.assertEqual(result["changed_files"], ["packages/blood/package.nix"])
-        self.assertEqual(len(result["assets"]), 2)
-        self.assertIn(sri(self.new["x86_64-linux"]), result["diff"])
-        self.assertIn(sri(self.new["aarch64-linux"]), result["diff"])
-        self.assertIn(NEW_SOURCE_REV, result["diff"])
-        self.assertIn(NEW_SOURCE_HASH, result["diff"])
-
-    def test_apply_is_atomic_and_second_run_is_idempotent(self) -> None:
-        record, checksums, _ = release_record("0.0.10", self.new)
-        read_asset, hash_asset = fake_fetchers(checksums, self.new)
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "package.nix"
-            path.write_text(self.current_text, encoding="utf-8")
-            result = run_update(
-                "apply",
-                path,
-                None,
-                release_fetcher=lambda _: record,
-                read_asset=read_asset,
-                hash_asset=hash_asset,
-            )
-            updated = path.read_text(encoding="utf-8")
-            self.assertEqual(result["status"], "updated")
-            self.assertEqual(
-                updated,
-                package_text("0.0.10", self.new, NEW_SOURCE_REV, NEW_SOURCE_HASH),
-            )
-            second = run_update(
-                "apply",
-                path,
-                None,
-                release_fetcher=lambda _: record,
-                read_asset=read_asset,
-                hash_asset=lambda _: self.fail("same release must not re-download"),
-            )
-            self.assertEqual(second["status"], "no-update")
-            self.assertEqual(path.read_text(encoding="utf-8"), updated)
-
-    def test_failed_second_architecture_does_not_partially_write(self) -> None:
-        record, checksums, _ = release_record("0.0.10", self.new)
-        read_asset, hash_asset = fake_fetchers(checksums, self.new)
-
-        def fail_arm(url: str) -> str:
-            if url.endswith("linux-arm64.tar.gz"):
-                raise UpdateError("fixture failure")
-            return hash_asset(url)
-
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "package.nix"
-            path.write_text(self.current_text, encoding="utf-8")
-            with self.assertRaisesRegex(UpdateError, "fixture failure"):
-                run_update(
-                    "apply",
-                    path,
-                    None,
-                    release_fetcher=lambda _: record,
-                    read_asset=read_asset,
-                    hash_asset=fail_arm,
-                )
-            self.assertEqual(path.read_text(encoding="utf-8"), self.current_text)
-
-    def test_older_release_never_downgrades(self) -> None:
-        record, _, _ = release_record("0.0.8", self.old)
-        result = prepare_update(
-            self.current_text, record, read_asset=lambda _: b"", hash_asset=lambda _: ""
-        )
-        self.assertEqual(result.status, "older-release")
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "package.nix"
-            path.write_text(self.current_text, encoding="utf-8")
-            with self.assertRaisesRegex(UpdateError, "downgrade"):
-                run_update("apply", path, None, release_fetcher=lambda _: record)
-            self.assertEqual(path.read_text(encoding="utf-8"), self.current_text)
-
-    def test_unexpected_changed_file_list_is_rejected(self) -> None:
-        with self.assertRaisesRegex(
-            UpdateError, "unexpected updater changed-file list"
-        ):
-            validate_changed_files(["packages/blood/package.nix", "flake.lock"])
-
-    def test_api_timeout_retries_three_times(self) -> None:
-        class TimeoutOpener:
+    def test_network_failure_retries_and_reports(self) -> None:
+        class FailingOpener:
             calls = 0
 
             def open(self, request: object, timeout: int) -> None:
                 self.calls += 1
                 raise TimeoutError("fixture timeout")
 
-        opener = TimeoutOpener()
+        opener = FailingOpener()
         with (
             patch("scripts.updater.blood.build_opener", return_value=opener),
             patch("scripts.updater.blood.time.sleep"),
         ):
             with self.assertRaisesRegex(UpdateError, "after 3 attempts"):
-                _fetch(
-                    "https://api.github.com/repos/anomalyco/blood/releases/latest",
-                    api=True,
-                )
+                _fetch("https://api.github.com/repos/anomalyco/blood/releases/latest", api=True)
         self.assertEqual(opener.calls, 3)
 
-    def test_api_rate_limit_error_is_clear_and_does_not_include_token(self) -> None:
+    def test_rate_limit_error_is_clear_and_hides_token(self) -> None:
         error = HTTPError(
             "https://api.github.com/repos/anomalyco/blood/releases/latest",
-            403,
-            "rate limited",
-            HTTPMessage(),
-            None,
+            403, "rate limited", HTTPMessage(), None,
         )
 
         class RateLimitOpener:
@@ -651,210 +512,425 @@ class BloodUpdaterTests(unittest.TestCase):
             patch.dict("os.environ", {"GITHUB_TOKEN": "secret-token"}),
         ):
             with self.assertRaisesRegex(UpdateError, "rate limit") as raised:
-                fetch_release(None)
+                updater.fetch_release(None)
         self.assertNotIn("secret-token", str(raised.exception))
 
-
-class VersionRegistryUpdaterTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.old = {"x86_64-linux": "1" * 64, "aarch64-linux": "2" * 64}
-        self.new = {"x86_64-linux": "3" * 64, "aarch64-linux": "4" * 64}
-
-    def release_pins(
-        self, version: str, digests: dict[str, str], source_rev: str, source_hash: str
-    ) -> dict[str, Any]:
-        arches = {"x86_64-linux": "x86_64", "aarch64-linux": "arm64"}
-        return {
-            "version": version,
-            "sourceRev": source_rev,
-            "sourceHash": source_hash,
-            "sources": {
-                system: {"arch": arches[system], "hash": sri(digest)}
-                for system, digest in digests.items()
+    def test_pagination_stops_on_short_page_and_skips_drafts_prereleases(self) -> None:
+        page1 = [
+            {
+                "tag_name": "v0.0.27",
+                "draft": True,
+                "prerelease": False,
             },
-            "llvmMajor": 21,
-            "bloodPackageLockSchema": 1,
-            "bloodPackageCacheSchema": 3,
-            "bloodPackageGitReceiptDomain": "blood.pkg.git.v3",
-            "bloodPackageTagReceiptDomain": "blood.pkg.tag.v1",
-            "bloodPackageWorkspaceReceiptDomain": "blood.pkg.ws-member.v2",
-        }
+            {
+                "tag_name": "v0.0.26",
+                "draft": False,
+                "prerelease": True,
+            },
+            {
+                "tag_name": "v0.0.25",
+                "draft": False,
+                "prerelease": False,
+            },
+        ]
+        with patch("scripts.updater.blood.fetch_release_page", return_value=page1) as fetch:
+            releases = list_releases()
+        fetch.assert_called_once_with(1)
+        self.assertEqual([item["tag_name"] for item in releases], ["v0.0.25"])
 
-    def make_fixture(
-        self,
-        root: Path,
-        *,
-        latest: str = "0.0.9",
-        existing: dict[str, dict[str, Any]] | None = None,
-    ) -> tuple[Path, Path, dict[str, Any]]:
-        versions_dir = root / "versions"
-        versions_dir.mkdir()
-        registry_file = root / "versions.nix"
-        entries = existing or {
-            "0.0.9": self.release_pins(
-                "0.0.9", self.old, OLD_SOURCE_REV, OLD_SOURCE_HASH
-            )
-        }
-        registry_file.write_text(
-            "let\n  registry = {\n"
-            f'    latest = "{latest}";\n'
-            "    releases = {\n"
-            + "".join(
-                f'      "{version}" = import ./versions/{version}.nix;\n'
-                for version in sorted(entries, key=version_tuple)
-            )
-            + "    };\n  };\nin registry\n",
-            encoding="utf-8",
+    def test_malformed_tag_in_discovery_fails(self) -> None:
+        with patch(
+            "scripts.updater.blood.fetch_release_page",
+            return_value=[{"tag_name": "v1.2", "draft": False, "prerelease": False}],
+        ):
+            with self.assertRaises(UpdateError):
+                list_releases()
+
+    def test_pagination_walks_multiple_pages(self) -> None:
+        first = [
+            {"tag_name": f"v0.1.{index}", "draft": False, "prerelease": False}
+            for index in range(100)
+        ]
+        second = [{"tag_name": "v0.0.1", "draft": False, "prerelease": False}]
+        with patch(
+            "scripts.updater.blood.fetch_release_page",
+            side_effect=[first, second],
+        ) as fetch:
+            releases = list_releases()
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(len(releases), 101)
+
+
+class CandidateVerificationTests(unittest.TestCase):
+    def prepare(self, version="0.0.26", digests=None, **release_kwargs):
+        digests = digests or NEW_DIGESTS
+        record, checksums, _ = release_record(version, digests, **release_kwargs)
+        read_asset, hash_asset = fake_fetchers(checksums, digests)
+        return prepare_candidate(
+            record,
+            None,
+            read_asset=read_asset,
+            hash_asset=hash_asset,
+            source_identity=lambda _: (NEW_REV, NEW_HASH),
         )
-        return registry_file, versions_dir, {"latest": latest, "releases": entries}
 
-    def run_candidate(
+    def test_candidate_defaults_builder_capabilities_off(self) -> None:
+        proposal = self.prepare()
+        assert proposal.manifest is not None
+        for platform in proposal.manifest["platforms"].values():
+            self.assertFalse(platform["capabilities"]["packageBuilder"])
+            self.assertFalse(platform["capabilities"]["offlineBuilds"])
+
+    def test_candidate_can_enable_builder_after_verified_source(self) -> None:
+        digests = NEW_DIGESTS
+        record, checksums, _ = release_record("0.0.26", digests)
+        read_asset, hash_asset = fake_fetchers(checksums, digests)
+        proposal = prepare_candidate(
+            record,
+            None,
+            read_asset=read_asset,
+            hash_asset=hash_asset,
+            source_identity=lambda _: (NEW_REV, NEW_HASH),
+            enable_builder=True,
+        )
+        assert proposal.manifest is not None
+        self.assertTrue(
+            proposal.manifest["platforms"]["x86_64-linux"]["capabilities"]["packageBuilder"]
+        )
+
+    def test_draft_and_prerelease_are_rejected(self) -> None:
+        for draft, prerelease in ((True, False), (False, True)):
+            with self.subTest(draft=draft, prerelease=prerelease), self.assertRaises(UpdateError):
+                self.prepare(draft=draft, prerelease=prerelease)
+
+    def test_missing_platform_asset_is_allowed_but_ambiguous_is_rejected(self) -> None:
+        proposal = self.prepare(omit_asset="aarch64-linux")
+        assert proposal.manifest is not None
+        self.assertEqual(list(proposal.manifest["platforms"]), ["x86_64-linux"])
+        with self.assertRaisesRegex(UpdateError, "at most one"):
+            self.prepare(duplicate_asset="blood-0.0.26-linux-arm64.tar.gz")
+        record, checksums, _ = release_record("0.0.26", NEW_DIGESTS)
+        record["assets"] = [a for a in record["assets"] if a["name"] != "SHA256SUMS.txt"]
+        read_asset, hash_asset = fake_fetchers(checksums, NEW_DIGESTS)
+        with self.assertRaisesRegex(UpdateError, "exactly one"):
+            prepare_candidate(
+                record, None, read_asset=read_asset, hash_asset=hash_asset,
+                source_identity=lambda _: (NEW_REV, NEW_HASH),
+            )
+
+    def test_malformed_asset_and_unexpected_url_are_rejected(self) -> None:
+        record, checksums, _ = release_record("0.0.26", NEW_DIGESTS)
+        record["assets"][1]["name"] = None
+        read_asset, hash_asset = fake_fetchers(checksums, NEW_DIGESTS)
+        with self.assertRaisesRegex(UpdateError, "malformed asset"):
+            prepare_candidate(record, None, read_asset=read_asset, hash_asset=hash_asset, source_identity=lambda _: (NEW_REV, NEW_HASH))
+        record, checksums, _ = release_record("0.0.26", NEW_DIGESTS)
+        record["assets"][1]["browser_download_url"] = "https://evil.example/blood.tar.gz"
+        read_asset, hash_asset = fake_fetchers(checksums, NEW_DIGESTS)
+        with self.assertRaisesRegex(UpdateError, "unexpected download URL"):
+            prepare_candidate(record, None, read_asset=read_asset, hash_asset=hash_asset, source_identity=lambda _: (NEW_REV, NEW_HASH))
+
+    def test_checksum_errors_extras_and_digest_disagreement_are_rejected(self) -> None:
+        record, checksums, _ = release_record("0.0.26", NEW_DIGESTS, checksum_text=b"not-a-checksum\n")
+        with self.assertRaisesRegex(UpdateError, "malformed"):
+            prepare_candidate(record, None, read_asset=lambda _: b"not-a-checksum\n", hash_asset=lambda _: "", source_identity=lambda _: (NEW_REV, NEW_HASH))
+        with self.assertRaisesRegex(UpdateError, "has no entry"):
+            self.prepare(omit_checksum="aarch64-linux")
+        line = f"{NEW_DIGESTS['x86_64-linux']}  blood-0.0.26-linux-x86_64.tar.gz\n"
+        sums = (line + line + f"{NEW_DIGESTS['aarch64-linux']}  blood-0.0.26-linux-arm64.tar.gz\n").encode()
+        record, _, _ = release_record("0.0.26", NEW_DIGESTS, checksum_text=sums)
+        with self.assertRaisesRegex(UpdateError, "duplicate checksum"):
+            prepare_candidate(record, None, read_asset=lambda _: sums, hash_asset=lambda _: "", source_identity=lambda _: (NEW_REV, NEW_HASH))
+        name = "blood-0.0.26-linux-arm64.tar.gz"
+        record, checksums, _ = release_record("0.0.26", NEW_DIGESTS, api_override={name: "f" * 64})
+        read_asset, hash_asset = fake_fetchers(checksums, NEW_DIGESTS)
+        with self.assertRaisesRegex(UpdateError, "API digest disagrees"):
+            prepare_candidate(record, None, read_asset=read_asset, hash_asset=hash_asset, source_identity=lambda _: (NEW_REV, NEW_HASH))
+        record, checksums, _ = release_record("0.0.26", NEW_DIGESTS)
+        record["assets"][0]["digest"] = "sha256:" + "f" * 64
+        with self.assertRaisesRegex(UpdateError, "SHA256SUMS.txt does not match"):
+            prepare_candidate(record, None, read_asset=lambda _: checksums, hash_asset=lambda _: "", source_identity=lambda _: (NEW_REV, NEW_HASH))
+
+    def test_archive_hash_mismatch_is_rejected(self) -> None:
+        record, checksums, _ = release_record("0.0.26", NEW_DIGESTS)
+        read_asset, _ = fake_fetchers(checksums, NEW_DIGESTS)
+        with self.assertRaisesRegex(UpdateError, "downloaded archive SHA-256"):
+            prepare_candidate(record, None, read_asset=read_asset, hash_asset=lambda _: "f" * 64, source_identity=lambda _: (NEW_REV, NEW_HASH))
+
+    def test_hex_to_sri_uses_raw_digest_bytes(self) -> None:
+        digest = "00" * 32
+        expected = "sha256-" + base64.b64encode(bytes.fromhex(digest)).decode("ascii")
+        self.assertEqual(hex_to_sri(digest), expected)
+
+    def test_existing_identical_release_is_noop_and_conflict_fails(self) -> None:
+        record, checksums, _ = release_record("0.0.25", OLD_DIGESTS)
+        read_asset, _ = fake_fetchers(checksums, OLD_DIGESTS)
+        existing = manifest("0.0.25")
+        proposal = prepare_candidate(
+            record,
+            existing,
+            read_asset=read_asset,
+            hash_asset=lambda _: self.fail("same release must not re-download with API digests"),
+            source_identity=lambda _: (OLD_REV, OLD_HASH),
+        )
+        self.assertEqual(proposal.status, "no-update")
+        with self.assertRaisesRegex(UpdateError, "same-tag integrity anomaly"):
+            prepare_candidate(
+                record, existing, read_asset=read_asset,
+                hash_asset=lambda _: OLD_DIGESTS["x86_64-linux"],
+                source_identity=lambda _: (NEW_REV, NEW_HASH),
+            )
+        changed = dict(OLD_DIGESTS)
+        changed["x86_64-linux"] = "a" * 64
+        record, checksums, _ = release_record("0.0.25", changed)
+        read_asset, hash_asset = fake_fetchers(checksums, changed)
+        with self.assertRaisesRegex(UpdateError, "same-tag integrity anomaly"):
+            prepare_candidate(record, existing, read_asset=read_asset, hash_asset=hash_asset, source_identity=lambda _: (OLD_REV, OLD_HASH))
+
+
+class RegistryUpdateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.versions = write_registry(self.root, [manifest("0.0.25")])
+
+    def source_identity(self, tag: str) -> tuple[str, str]:
+        if tag == "v0.0.25":
+            return OLD_REV, OLD_HASH
+        return NEW_REV, NEW_HASH
+
+    def run_update(
         self,
         mode: str,
-        registry_file: Path,
-        versions_dir: Path,
-        registry: dict[str, Any],
-        version: str,
-        digests: dict[str, str],
+        tag: str | None = None,
         *,
-        keep_latest: bool = False,
-        hash_asset: Callable[[str], str] | None = None,
+        releases: list[dict[str, Any]] | None = None,
+        digests: dict[str, str] | None = None,
+        backfill: bool = False,
+        enable_builder: bool = False,
+        hash_override: Any = None,
     ) -> dict[str, Any]:
-        release, checksums, _ = release_record(version, digests)
-        read_asset, default_hash_asset = fake_fetchers(checksums, digests)
+        digests = digests or NEW_DIGESTS
+        records: dict[str, tuple[dict[str, Any], bytes]] = {}
+        if releases is None:
+            record, checksums, _ = release_record("0.0.26", digests)
+            release_list = [record]
+        else:
+            release_list = releases
+            for item in releases:
+                tag_name = item["tag_name"]
+                if isinstance(tag_name, str):
+                    version = tag_name[1:]
+                    _, checksums, _ = release_record(version, digests)
+                    records[version] = (item, checksums)
+        if tag is not None and not release_list:
+            record, checksums, _ = release_record(tag[1:], digests)
+            release_list = [record]
+        if releases is None:
+            records["0.0.26"] = (release_list[0], release_record("0.0.26", digests)[1])
 
-        def source_identity(tag: str) -> tuple[str, str]:
-            if tag in {"v0.0.8", "v0.0.9"}:
-                return OLD_SOURCE_REV, OLD_SOURCE_HASH
-            return NEW_SOURCE_REV, NEW_SOURCE_HASH
+        def lister() -> list[dict[str, Any]]:
+            return release_list
 
+        def fetcher(selected_tag: str) -> dict[str, Any]:
+            return release_record(selected_tag[1:], digests)[0]
+
+        def read_asset(url: str) -> bytes:
+            for version, (_, checksums) in records.items():
+                if f"/v{version}/" in url:
+                    return checksums
+            return release_record("0.0.26", digests)[1]
+
+        read_asset_local, hash_asset_local = fake_fetchers(
+            release_record("0.0.26", digests)[1], digests
+        )
+        if hash_override is not None:
+            hash_asset_local = hash_override
         return run_registry_update(
             mode,
-            registry_file,
-            versions_dir,
-            f"v{version}",
-            keep_latest=keep_latest,
-            release_fetcher=lambda _: release,
+            self.versions,
+            tag,
+            backfill=backfill,
+            enable_builder=enable_builder,
+            release_fetcher=fetcher,
+            releases_lister=lister,
             read_asset=read_asset,
-            hash_asset=hash_asset or default_hash_asset,
-            source_identity=source_identity,
-            registry_loader=lambda _: registry,
-            release_loader=lambda _: {},
+            hash_asset=hash_asset_local,
+            source_identity=self.source_identity,
         )
 
-    def test_apply_appends_and_advances_latest_without_changing_old_metadata(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            registry_file, versions_dir, registry = self.make_fixture(Path(directory))
-            old_file = versions_dir / "0.0.9.nix"
-            old_file.write_text("immutable old release\n", encoding="utf-8")
-            old_bytes = old_file.read_bytes()
-            result = self.run_candidate(
-                "apply", registry_file, versions_dir, registry, "0.0.10", self.new
-            )
-            self.assertEqual(result["status"], "updated")
-            self.assertEqual(result["latest_after"], "0.0.10")
-            self.assertEqual(old_file.read_bytes(), old_bytes)
-            self.assertTrue((versions_dir / "0.0.10.nix").exists())
-            text = registry_file.read_text(encoding="utf-8")
-            self.assertLess(
-                text.index('"0.0.9" = import'), text.index('"0.0.10" = import')
-            )
-            self.assertIn('latest = "0.0.10";', text)
+    def test_apply_adds_release_deterministically_and_preserves_old_file(self) -> None:
+        before = (self.versions / "0.0.25.json").read_bytes()
+        result = self.run_update("apply")
+        self.assertEqual(result["status"], "updated")
+        self.assertEqual(result["new_version"], "0.0.26")
+        self.assertEqual((self.versions / "0.0.25.json").read_bytes(), before)
+        added = (self.versions / "0.0.26.json").read_text(encoding="utf-8")
+        registry = load_registry(self.versions)
+        self.assertEqual(canonical_json(registry["releases"]["0.0.26"]), added)
+        self.assertEqual(registry["latest"], "0.0.26")
+        changed = result["changed_files"]
+        self.assertEqual(len(changed), 1)
+        self.assertTrue(changed[0].endswith("versions/0.0.26.json"))
 
-    def test_keep_latest_appends_release_without_advancing_pointer(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            registry_file, versions_dir, registry = self.make_fixture(Path(directory))
-            result = self.run_candidate(
-                "apply",
-                registry_file,
-                versions_dir,
-                registry,
-                "0.0.10",
-                self.new,
-                keep_latest=True,
-            )
-            self.assertEqual(result["latest_after"], "0.0.9")
-            self.assertIn('"0.0.10" = import ./versions/0.0.10.nix;', registry_file.read_text())
+    def test_second_identical_apply_is_noop(self) -> None:
+        self.run_update("apply")
+        result = self.run_update("apply")
+        self.assertEqual(result["status"], "no-update")
+        self.assertEqual(result["changed_files"], [])
 
-    def test_historical_import_does_not_move_latest(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            registry_file, versions_dir, registry = self.make_fixture(Path(directory))
-            result = self.run_candidate(
-                "apply", registry_file, versions_dir, registry, "0.0.8", self.old
-            )
-            self.assertEqual(result["latest_after"], "0.0.9")
-            self.assertIn('"0.0.8" = import ./versions/0.0.8.nix;', registry_file.read_text())
+    def test_dry_run_and_check_do_not_write(self) -> None:
+        dry = self.run_update("dry-run")
+        self.assertEqual(dry["status"], "update-available")
+        self.assertFalse((self.versions / "0.0.26.json").exists())
+        check = self.run_update("check")
+        self.assertEqual(check["status"], "check")
+        self.assertEqual(check["eligible"], ["0.0.26"])
+        self.assertFalse((self.versions / "0.0.26.json").exists())
 
-    def test_conflicting_retained_release_fails_without_writing(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            conflict = self.release_pins(
-                "0.0.10", self.old, NEW_SOURCE_REV, NEW_SOURCE_HASH
-            )
-            registry_file, versions_dir, registry = self.make_fixture(
-                root,
-                existing={
-                    "0.0.9": self.release_pins(
-                        "0.0.9", self.old, OLD_SOURCE_REV, OLD_SOURCE_HASH
-                    ),
-                    "0.0.10": conflict,
-                },
-            )
-            before = registry_file.read_bytes()
-            with self.assertRaisesRegex(UpdateError, "different pins"):
-                self.run_candidate(
-                    "apply", registry_file, versions_dir, registry, "0.0.10", self.new
+    def test_conflicting_retained_manifest_fails_without_writing(self) -> None:
+        (self.versions / "0.0.26.json").write_text(
+            canonical_json(manifest("0.0.26", OLD_DIGESTS, rev=NEW_REV, source_hash=NEW_HASH, builder=False)),
+            encoding="utf-8",
+        )
+        before = (self.versions / "0.0.26.json").read_bytes()
+        with self.assertRaisesRegex(UpdateError, "same-tag integrity anomaly"):
+            self.run_update("apply")
+        self.assertEqual((self.versions / "0.0.26.json").read_bytes(), before)
+        self.assertFalse((self.versions / "0.0.27.json").exists())
+
+    def test_failed_archive_verification_leaves_no_candidate(self) -> None:
+        def fail_arm(url: str) -> str:
+            if url.endswith("linux-arm64.tar.gz"):
+                raise UpdateError("fixture archive failure")
+            return NEW_DIGESTS["x86_64-linux"]
+
+        with self.assertRaisesRegex(UpdateError, "fixture archive failure"):
+            self.run_update("apply", hash_override=fail_arm)
+        self.assertFalse((self.versions / "0.0.26.json").exists())
+
+    def test_failed_atomic_write_rolls_back_all_files(self) -> None:
+        (self.versions / "0.0.25.json").unlink()
+        (self.versions / "0.0.28.json").write_text(
+            canonical_json(manifest("0.0.28", NEW_DIGESTS, rev=NEW_REV, source_hash=NEW_HASH)),
+            encoding="utf-8",
+        )
+        releases = []
+        checksums: dict[str, bytes] = {}
+        for version in ("0.0.24", "0.0.27"):
+            record, sums, _ = release_record(version, NEW_DIGESTS)
+            releases.append(record)
+            checksums[version] = sums
+        real_write = updater._atomic_write
+        calls = 0
+
+        def flaky(path: Path, text: str) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("disk full")
+            real_write(path, text)
+
+        with patch("scripts.updater.blood._atomic_write", side_effect=flaky):
+            with self.assertRaises(OSError):
+                run_registry_update(
+                    "apply", self.versions, None, backfill=True,
+                    release_fetcher=lambda tag: release_record(tag[1:], NEW_DIGESTS)[0],
+                    releases_lister=lambda: releases,
+                    read_asset=lambda url: checksums[next(v for v in checksums if f"/v{v}/" in url)],
+                    hash_asset=fake_fetchers(b"", NEW_DIGESTS)[1],
+                    source_identity=lambda _: (NEW_REV, NEW_HASH),
                 )
-            self.assertEqual(registry_file.read_bytes(), before)
-            self.assertFalse((versions_dir / "0.0.10.nix").exists())
+        self.assertFalse((self.versions / "0.0.24.json").exists())
+        self.assertFalse((self.versions / "0.0.27.json").exists())
 
-    def test_failed_archive_verification_leaves_no_candidate_files(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            registry_file, versions_dir, registry = self.make_fixture(Path(directory))
-            before = registry_file.read_bytes()
+    def test_backfill_plan_is_read_only_and_apply_preserves_latest(self) -> None:
+        self.versions.joinpath("0.0.25.json").unlink()
+        (self.versions / "0.0.26.json").write_text(
+            canonical_json(manifest("0.0.26", NEW_DIGESTS, rev=NEW_REV, source_hash=NEW_HASH)),
+            encoding="utf-8",
+        )
+        releases = []
+        records: dict[str, tuple[dict[str, Any], bytes]] = {}
+        for version in ("0.0.24", "0.0.25", "0.0.26", "0.0.27"):
+            record, sums, _ = release_record(version, NEW_DIGESTS)
+            releases.append(record)
+            records[version] = (record, sums)
+        plan = self.run_update("check", releases=releases, backfill=True)
+        self.assertEqual(plan["status"], "backfill-plan")
+        self.assertEqual(plan["backfill_plan"], ["0.0.24", "0.0.25"])
+        self.assertFalse((self.versions / "0.0.24.json").exists())
+        applied = self.run_update("apply", releases=releases, backfill=True)
+        self.assertEqual(applied["status"], "updated")
+        self.assertEqual(applied["releases"], ["0.0.24", "0.0.25"])
+        registry = load_registry(self.versions)
+        self.assertEqual(registry["latest"], "0.0.26")
+        self.assertEqual(registry["ordered"], ["0.0.24", "0.0.25", "0.0.26"])
 
-            def fail_arm(url: str) -> str:
-                if url.endswith("linux-arm64.tar.gz"):
-                    raise UpdateError("fixture archive failure")
-                return self.new["x86_64-linux"]
+    def test_latest_apply_imports_only_newest_missing_release(self) -> None:
+        releases = []
+        records: dict[str, tuple[dict[str, Any], bytes]] = {}
+        for version in ("0.0.26", "0.0.27", "0.0.28"):
+            record, sums, _ = release_record(version, NEW_DIGESTS)
+            releases.append(record)
+            records[version] = (record, sums)
+        source_map = {f"v{version}": (NEW_REV, NEW_HASH) for version in records}
+        source_map["v0.0.25"] = (OLD_REV, OLD_HASH)
 
-            with self.assertRaisesRegex(UpdateError, "fixture archive failure"):
-                self.run_candidate(
-                    "apply",
-                    registry_file,
-                    versions_dir,
-                    registry,
-                    "0.0.10",
-                    self.new,
-                    hash_asset=fail_arm,
-                )
-            self.assertEqual(registry_file.read_bytes(), before)
-            self.assertFalse((versions_dir / "0.0.10.nix").exists())
+        def read_asset(url: str) -> bytes:
+            version = next(v for v in records if f"/v{v}/" in url)
+            return records[version][1]
 
-    def test_identical_retained_release_is_idempotent(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            expected = self.release_pins(
-                "0.0.10", self.new, NEW_SOURCE_REV, NEW_SOURCE_HASH
-            )
-            registry_file, versions_dir, registry = self.make_fixture(
-                Path(directory),
-                latest="0.0.10",
-                existing={
-                    "0.0.9": self.release_pins(
-                        "0.0.9", self.old, OLD_SOURCE_REV, OLD_SOURCE_HASH
-                    ),
-                    "0.0.10": expected,
-                },
-            )
-            version_file = versions_dir / "0.0.10.nix"
-            version_file.write_text(_render_release_nix(expected), encoding="utf-8")
-            before = registry_file.read_bytes()
-            result = self.run_candidate(
-                "apply", registry_file, versions_dir, registry, "0.0.10", self.new
-            )
-            self.assertEqual(result["status"], "no-update")
-            self.assertEqual(result["changed_files"], [])
-            self.assertEqual(registry_file.read_bytes(), before)
+        result = run_registry_update(
+            "apply", self.versions, None,
+            releases_lister=lambda: releases,
+            release_fetcher=lambda tag: records[tag[1:]][0],
+            read_asset=read_asset,
+            hash_asset=fake_fetchers(b"", NEW_DIGESTS)[1],
+            source_identity=lambda tag: source_map[tag],
+        )
+        self.assertEqual(result["new_version"], "0.0.28")
+        self.assertFalse((self.versions / "0.0.27.json").exists())
+        self.assertEqual(load_registry(self.versions)["latest"], "0.0.28")
+
+    def test_older_tag_can_be_imported_without_downgrade(self) -> None:
+        record, checksums, _ = release_record("0.0.24", OLD_DIGESTS)
+        result = self.run_update(
+            "apply", "v0.0.24", releases=[record], digests=OLD_DIGESTS
+        )
+        self.assertEqual(result["status"], "updated")
+        self.assertEqual(load_registry(self.versions)["latest"], "0.0.25")
+
+
+    def test_pre_0_0_24_linux_release_is_refused(self) -> None:
+        with self.assertRaisesRegex(UpdateError, "before 0.0.24"):
+            self.run_update("apply", "v0.0.23", releases=[], digests=OLD_DIGESTS)
+
+    def test_backfill_excludes_pre_0_0_24_releases(self) -> None:
+        self.versions.joinpath("0.0.25.json").unlink()
+        (self.versions / "0.0.26.json").write_text(
+            canonical_json(manifest("0.0.26", NEW_DIGESTS, rev=NEW_REV, source_hash=NEW_HASH)),
+            encoding="utf-8",
+        )
+        releases = [release_record(version, NEW_DIGESTS)[0] for version in ("0.0.23", "0.0.24")]
+        plan = self.run_update("check", releases=releases, backfill=True)
+        self.assertEqual(plan["backfill_plan"], ["0.0.24"])
+
+    def test_verify_all_offline_and_remote(self) -> None:
+        offline = verify_all_registry(self.versions)
+        self.assertEqual(offline["status"], "ok")
+        self.assertEqual(offline["verified"], ["0.0.25"])
+        record, checksums, _ = release_record("0.0.25", OLD_DIGESTS)
+        read_asset, _ = fake_fetchers(checksums, OLD_DIGESTS)
+        remote = verify_all_registry(
+            self.versions, remote=True,
+            release_fetcher=lambda tag: record,
+            read_asset=read_asset,
+            hash_asset=lambda _: self.fail("API digest avoids re-download"),
+            source_identity=lambda _: (OLD_REV, OLD_HASH),
+        )
+        self.assertEqual(remote["verified"], ["0.0.25"])
 
 
 if __name__ == "__main__":

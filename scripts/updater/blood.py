@@ -1,11 +1,11 @@
-"""Secure release discovery and atomic hash updates for Blood."""
+"""Verified, additive Blood release registry updates."""
 
 from __future__ import annotations
 
-import fcntl
 import argparse
 import base64
 import difflib
+import fcntl
 import hashlib
 import io
 import json
@@ -24,23 +24,34 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .hash import hex_to_sri
+from scripts.blood_registry import (
+    COMMIT_RE,
+    SRI_RE,
+    SUPPORTED_CACHE_SCHEMAS,
+    SUPPORTED_GIT_DOMAIN,
+    SUPPORTED_LOCK_SCHEMAS,
+    SUPPORTED_TAG_DOMAIN,
+    SUPPORTED_WORKSPACE_DOMAIN,
+    SYSTEM_ASSETS,
+    RegistryError,
+    canonical_json,
+    expected_asset_url,
+    load_registry,
+    strict_json_loads,
+    validate_manifest,
+    version_tuple as _version_tuple,
+)
+from scripts.updater.hash import hex_to_sri
 
 API_RELEASES = "https://api.github.com/repos/anomalyco/blood/releases"
-API_COMMITS = "https://api.github.com/repos/anomalyco/blood/commits"
+API_GIT = "https://api.github.com/repos/anomalyco/blood/git"
 RELEASES = "https://github.com/anomalyco/blood/releases"
 VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+", re.ASCII)
 HEX_RE = re.compile(r"[0-9a-fA-F]{64}", re.ASCII)
-COMMIT_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
-SRI_RE = re.compile(r"sha256-[A-Za-z0-9+/]{43}=", re.ASCII)
 NIX32_RE = re.compile(r"[0-9abcdfghijklmnpqrsvwxyz]{52}", re.ASCII)
 CHECKSUM_RE = re.compile(
     r"([0-9a-fA-F]{64})[ \t]+[* ]?([A-Za-z0-9][A-Za-z0-9._+-]*)", re.ASCII
 )
-REQUIRED_ASSETS = {
-    "x86_64-linux": ("x86_64", "linux-x86_64"),
-    "aarch64-linux": ("arm64", "linux-arm64"),
-}
 ASSET_HOSTS = {"github.com", "release-assets.githubusercontent.com"}
 SOURCE_HOSTS = {"github.com", "codeload.github.com"}
 API_HOSTS = {"api.github.com"}
@@ -48,12 +59,8 @@ REQUEST_TIMEOUT = 30
 MAX_CHECKSUM_BYTES = 1_000_000
 MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
 MAX_SOURCE_ARCHIVE_BYTES = 256 * 1024 * 1024
-PACKAGE_LOCK_SCHEMA = 1
-PACKAGE_CACHE_SCHEMA = 3
-PACKAGE_GIT_RECEIPT_DOMAIN = "blood.pkg.git.v3"
-PACKAGE_TAG_RECEIPT_DOMAIN = "blood.pkg.tag.v1"
-PACKAGE_WORKSPACE_RECEIPT_DOMAIN = "blood.pkg.ws-member.v2"
-PACKAGE_LLVM_MAJOR = 21
+MAX_PAGES = 100
+MIN_LINUX_VERSION = (0, 0, 24)
 SOURCE_FILES = (
     "compiler/ir/version.blood",
     "compiler/drive_core/workspace/lock.blood",
@@ -63,7 +70,7 @@ SOURCE_FILES = (
 
 
 class UpdateError(Exception):
-    """Raised when release metadata or archive verification fails."""
+    """Raised when release metadata, verification, or atomic publication fails."""
 
 
 @dataclass(frozen=True)
@@ -78,28 +85,40 @@ class AssetDigest:
 @dataclass(frozen=True)
 class Proposal:
     status: str
-    old_version: str
+    old_version: str | None
     new_version: str
     release_url: str
     assets: tuple[AssetDigest, ...]
     source_rev: str
     source_hash: str
-    updated_text: str
+    manifest: dict[str, Any] | None
 
 
 def version_tuple(version: str) -> tuple[int, int, int]:
-    """Parse the strict three-part version used by Blood releases."""
-    if VERSION_RE.fullmatch(version) is None:
-        raise UpdateError(f"invalid Blood version: {version!r}")
-    parts = version.split(".")
-    return (int(parts[0]), int(parts[1]), int(parts[2]))
+    try:
+        return _version_tuple(version)
+    except RegistryError as error:
+        raise UpdateError(str(error)) from error
 
 
 def release_version(tag: str) -> str:
-    """Validate and remove the v prefix from an upstream tag."""
-    if not tag.startswith("v") or VERSION_RE.fullmatch(tag[1:]) is None:
+    if not isinstance(tag, str) or not tag.startswith("v"):
         raise UpdateError(f"invalid Blood release tag {tag!r}; expected vX.Y.Z")
-    return tag[1:]
+    version = tag[1:]
+    if VERSION_RE.fullmatch(version) is None or version_tuple(version) == ():
+        raise UpdateError(f"invalid Blood release tag {tag!r}; expected vX.Y.Z")
+    if ".".join(str(part) for part in version_tuple(version)) != version:
+        raise UpdateError(f"invalid Blood release tag {tag!r}; leading zeros are forbidden")
+    return version
+
+
+def valid_sri(value: str) -> bool:
+    if not isinstance(value, str) or SRI_RE.fullmatch(value) is None:
+        return False
+    try:
+        return len(base64.b64decode(value.removeprefix("sha256-"), validate=True)) == 32
+    except ValueError:
+        return False
 
 
 def _allowed_url(url: str, allowed_hosts: set[str]) -> bool:
@@ -118,8 +137,6 @@ def _allowed_url(url: str, allowed_hosts: set[str]) -> bool:
 
 
 class SafeRedirectHandler(HTTPRedirectHandler):
-    """Reject non-HTTPS redirects and redirects outside the expected hosts."""
-
     def __init__(self, allowed_hosts: set[str]) -> None:
         super().__init__()
         self.allowed_hosts = allowed_hosts
@@ -152,7 +169,6 @@ def _fetch(
     )
     if not _allowed_url(url, allowed_hosts):
         raise UpdateError(f"refusing unexpected {'API' if api else 'asset'} URL")
-
     headers = {"User-Agent": "bloodwerk-nix-updater"}
     if api:
         headers["Accept"] = "application/vnd.github+json"
@@ -160,7 +176,6 @@ def _fetch(
         token = os.environ.get("GITHUB_TOKEN")
         if token:
             headers["Authorization"] = f"Bearer {token}"
-
     request = Request(url, headers=headers)
     opener = build_opener(SafeRedirectHandler(allowed_hosts))
     last_error = "request failed"
@@ -194,9 +209,7 @@ def _fetch(
             if error.code == 429 or 500 <= error.code < 600:
                 last_error = f"HTTP {error.code}"
             else:
-                raise UpdateError(
-                    f"HTTP {error.code} while fetching release data"
-                ) from error
+                raise UpdateError(f"HTTP {error.code} while fetching release data") from error
         except (URLError, TimeoutError, OSError) as error:
             last_error = str(error)
         if attempt < 2:
@@ -204,18 +217,64 @@ def _fetch(
     raise UpdateError(f"request failed after 3 attempts: {last_error}")
 
 
-def fetch_json(url: str) -> dict[str, Any]:
-    """Fetch one GitHub release API record with bounded retries."""
+def _fetch_json_value(url: str) -> Any:
     raw = _fetch(url, api=True, max_bytes=MAX_CHECKSUM_BYTES)
     if not isinstance(raw, bytes):
         raise UpdateError("internal error: API response was not bytes")
     try:
-        data = json.loads(raw)
+        return json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise UpdateError("GitHub API returned invalid JSON") from error
+
+
+def fetch_json(url: str) -> dict[str, Any]:
+    data = _fetch_json_value(url)
     if not isinstance(data, dict):
         raise UpdateError("GitHub API returned an unexpected response")
     return data
+
+
+def fetch_release_page(page: int) -> list[dict[str, Any]]:
+    url = f"{API_RELEASES}?per_page=100&page={page}"
+    data = _fetch_json_value(url)
+    if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+        raise UpdateError("GitHub API returned an unexpected release page")
+    return data
+
+
+def list_releases() -> list[dict[str, Any]]:
+    """Walk paginated release metadata and return stable, well-tagged records."""
+    releases: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for page in range(1, MAX_PAGES + 1):
+        batch = fetch_release_page(page)
+        for release in batch:
+            tag = release.get("tag_name")
+            if not isinstance(tag, str):
+                raise UpdateError("release has no valid tag_name")
+            version = release_version(tag)
+            if version in seen:
+                raise UpdateError(f"duplicate release returned by API: {tag}")
+            seen.add(version)
+            if release.get("draft") is not False or release.get("prerelease") is not False:
+                if not isinstance(release.get("draft"), bool) or not isinstance(
+                    release.get("prerelease"), bool
+                ):
+                    raise UpdateError(f"release {tag} has invalid draft or prerelease metadata")
+                continue
+            releases.append(release)
+        if len(batch) < 100:
+            return releases
+    raise UpdateError(f"release API pagination exceeded {MAX_PAGES} pages")
+
+
+def fetch_release(tag: str | None) -> dict[str, Any]:
+    if tag is None:
+        url = f"{API_RELEASES}/latest"
+    else:
+        release_version(tag)
+        url = f"{API_RELEASES}/tags/{tag}"
+    return fetch_json(url)
 
 
 def _source_archive_files(archive: bytes) -> dict[str, str]:
@@ -223,14 +282,22 @@ def _source_archive_files(archive: bytes) -> dict[str, str]:
     found: dict[str, str] = {}
     try:
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as source:
+            total = 0
             for member in source.getmembers():
+                if member.name.startswith("/") or ".." in member.name.split("/"):
+                    raise UpdateError("Blood source archive contains an unsafe path")
+                if not (member.isfile() or member.isdir()):
+                    raise UpdateError("Blood source archive contains a non-regular entry")
+                total += member.size
+                if total > MAX_SOURCE_ARCHIVE_BYTES:
+                    raise UpdateError("Blood source archive expands beyond its size limit")
                 parts = member.name.split("/", 1)
-                if len(parts) != 2 or parts[1] not in wanted:
+                if len(parts) != 2 or parts[1] not in wanted or not member.isfile():
                     continue
                 relative = parts[1]
                 if relative in found:
                     raise UpdateError(f"Blood source archive has duplicate {relative}")
-                if not member.isfile() or member.size > 1_000_000:
+                if member.size > 1_000_000:
                     raise UpdateError(f"Blood source archive has invalid {relative}")
                 stream = source.extractfile(member)
                 if stream is None:
@@ -244,13 +311,12 @@ def _source_archive_files(archive: bytes) -> dict[str, str]:
         raise UpdateError(f"could not read Blood source archive: {error}") from error
     missing = wanted - found.keys()
     if missing:
-        raise UpdateError(
-            f"Blood source archive is missing {', '.join(sorted(missing))}"
-        )
+        raise UpdateError(f"Blood source archive is missing {', '.join(sorted(missing))}")
     return found
 
 
-def validate_compiler_source(archive: bytes, version: str) -> None:
+def validate_compiler_source(archive: bytes, version: str) -> dict[str, Any]:
+    """Validate release source and return the builder protocol it proves."""
     files = _source_archive_files(archive)
     version_source = files["compiler/ir/version.blood"]
     values: list[int] = []
@@ -267,28 +333,19 @@ def validate_compiler_source(archive: bytes, version: str) -> None:
         raise UpdateError(
             f"Blood release tag v{version} contains compiler source version {source_version}"
         )
-
     lock_source = files["compiler/drive_core/workspace/lock.blood"]
     schema = re.search(r"(?m)^const LOCK_SCHEMA_VERSION: u64 = ([0-9]+)$", lock_source)
-    if schema is None or int(schema.group(1)) != PACKAGE_LOCK_SCHEMA:
+    if schema is None or int(schema.group(1)) not in SUPPORTED_LOCK_SCHEMAS:
         actual = schema.group(1) if schema is not None else "missing"
         raise UpdateError(
-            f"Blood package.lock schema {actual} is unsupported; expected schema {PACKAGE_LOCK_SCHEMA}"
+            f"Blood package.lock schema {actual} is unsupported; expected schema 1"
         )
     locked_dep = re.search(r"(?ms)^pub struct LockedDep \{(.*?)^\}", lock_source)
     if locked_dep is None:
         raise UpdateError("Blood source has no LockedDep definition")
     required_fields = {
-        "name",
-        "url",
-        "rev",
-        "commit",
-        "hash",
-        "path",
-        "deps",
-        "caps",
-        "allow_ffi",
-        "allow_callbacks",
+        "name", "url", "rev", "commit", "hash", "path",
+        "deps", "caps", "allow_ffi", "allow_callbacks",
     }
     present_fields = set(re.findall(r"(?m)^\s+([a-z_]+):", locked_dep.group(1)))
     missing_fields = required_fields - present_fields
@@ -296,38 +353,27 @@ def validate_compiler_source(archive: bytes, version: str) -> None:
         raise UpdateError(
             f"Blood LockedDep fields are incompatible: missing {', '.join(sorted(missing_fields))}"
         )
-
-    git_receipt = re.search(
-        r"(?ms)^fn pkg_git_receipt\([^\n]*\) \{(.*?)^\}",
-        files["compiler/drive_core/workspace/pkg_mount.blood"],
-    )
+    mounts = files["compiler/drive_core/workspace/pkg_mount.blood"]
+    git_receipt = re.search(r"(?ms)^fn pkg_git_receipt\([^\n]*\) \{(.*?)^\}", mounts)
     if git_receipt is None or any(
         marker not in git_receipt.group(1)
         for marker in (
-            "d.url.clone()",
-            "d.rev.clone()",
-            "d.path.clone()",
-            "d.hash.clone()",
-            f'"{PACKAGE_GIT_RECEIPT_DOMAIN}"',
+            "d.url.clone()", "d.rev.clone()", "d.path.clone()", "d.hash.clone()",
+            f'"{SUPPORTED_GIT_DOMAIN}"',
         )
     ):
         raise UpdateError("Blood Git package-cache receipt format is incompatible")
-
     tag_receipt = re.search(
-        r"(?ms)^pub fn pkg_official_tag_receipt\([^\n]*\) .*?\{(.*?)^\}",
-        files["compiler/drive_core/workspace/pkg_mount.blood"],
+        r"(?ms)^pub fn pkg_official_tag_receipt\([^\n]*\) .*?\{(.*?)^\}", mounts
     )
     if tag_receipt is None or any(
         marker not in tag_receipt.group(1)
         for marker in (
-            "pkg_fetch_url(url)",
-            "tag_ref.clone()",
-            "commit.clone()",
-            f'"{PACKAGE_TAG_RECEIPT_DOMAIN}"',
+            "pkg_fetch_url(url)", "tag_ref.clone()", "commit.clone()",
+            f'"{SUPPORTED_TAG_DOMAIN}"',
         )
     ):
         raise UpdateError("Blood package tag receipt format is incompatible")
-
     workspace_receipt = re.search(
         r"(?ms)^priv fn pkg_ws_member_receipt\([^\n]*\) .*?\{(.*?)^\}",
         files["compiler/drive_core/workspace/ws_sibling.blood"],
@@ -335,15 +381,20 @@ def validate_compiler_source(archive: bytes, version: str) -> None:
     if workspace_receipt is None or any(
         marker not in workspace_receipt.group(1)
         for marker in (
-            "pkg_fetch_url(url)",
-            "commit.clone()",
-            "dep_name.clone()",
-            f'"{PACKAGE_WORKSPACE_RECEIPT_DOMAIN}"',
+            "pkg_fetch_url(url)", "commit.clone()", "dep_name.clone()",
+            f'"{SUPPORTED_WORKSPACE_DOMAIN}"',
         )
     ):
-        raise UpdateError(
-            "Blood workspace package-cache receipt format is incompatible"
-        )
+        raise UpdateError("Blood workspace package-cache receipt format is incompatible")
+    return {
+        "packageBuilder": True,
+        "offlineBuilds": True,
+        "lockSchemas": list(SUPPORTED_LOCK_SCHEMAS),
+        "cacheSchemas": list(SUPPORTED_CACHE_SCHEMAS),
+        "gitReceiptDomain": SUPPORTED_GIT_DOMAIN,
+        "tagReceiptDomain": SUPPORTED_TAG_DOMAIN,
+        "workspaceReceiptDomain": SUPPORTED_WORKSPACE_DOMAIN,
+    }
 
 
 def nix_unpack_hash(archive: bytes) -> str:
@@ -355,91 +406,63 @@ def nix_unpack_hash(archive: bytes) -> str:
         try:
             prefetched = subprocess.run(
                 ["nix-prefetch-url", "--unpack", "--type", "sha256", path.as_uri()],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=300,
+                check=False, capture_output=True, text=True, timeout=300,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise UpdateError(
-                f"could not prefetch Blood source archive: {error}"
-            ) from error
+            raise UpdateError(f"could not prefetch Blood source archive: {error}") from error
         if prefetched.returncode != 0:
             raise UpdateError(
                 f"could not prefetch Blood source archive: {prefetched.stderr.strip()}"
             )
-        nix32 = (
-            prefetched.stdout.strip().splitlines()[-1]
-            if prefetched.stdout.strip()
-            else ""
-        )
+        nix32 = prefetched.stdout.strip().splitlines()[-1] if prefetched.stdout.strip() else ""
         if NIX32_RE.fullmatch(nix32) is None:
             raise UpdateError("nix-prefetch-url returned an invalid source hash")
         try:
             converted = subprocess.run(
-                [
-                    "nix",
-                    "hash",
-                    "convert",
-                    "--hash-algo",
-                    "sha256",
-                    "--from",
-                    "nix32",
-                    "--to",
-                    "sri",
-                    nix32,
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=30,
+                ["nix", "hash", "convert", "--hash-algo", "sha256", "--from", "nix32", "--to", "sri", nix32],
+                check=False, capture_output=True, text=True, timeout=30,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise UpdateError(
-                f"could not convert Blood source hash: {error}"
-            ) from error
+            raise UpdateError(f"could not convert Blood source hash: {error}") from error
         result = converted.stdout.strip()
         if converted.returncode != 0 or not valid_sri(result):
             raise UpdateError("nix hash convert returned an invalid source hash")
         return result
 
 
-def valid_sri(value: str) -> bool:
-    if SRI_RE.fullmatch(value) is None:
-        return False
-    try:
-        return len(base64.b64decode(value.removeprefix("sha256-"), validate=True)) == 32
-    except ValueError:
-        return False
+def resolve_tag_commit(tag: str) -> str:
+    """Resolve a lightweight or annotated tag through the Git data API."""
+    ref = fetch_json(f"{API_GIT}/ref/tags/{tag}")
+    target = ref.get("object")
+    if not isinstance(target, dict):
+        raise UpdateError("GitHub tag reference has no object")
+    for _ in range(5):
+        if not isinstance(target, dict):
+            raise UpdateError("GitHub annotated tag has no target object")
+        sha = target.get("sha")
+        kind = target.get("type")
+        if not isinstance(sha, str):
+            raise UpdateError("GitHub tag target has no commit identity")
+        if COMMIT_RE.fullmatch(sha) is not None and kind == "commit":
+            return sha
+        if kind != "tag":
+            raise UpdateError("GitHub tag does not resolve to a commit")
+        annotated = fetch_json(f"{API_GIT}/tags/{sha}")
+        target = annotated.get("object")
+    raise UpdateError("GitHub annotated tag nesting is too deep")
 
 
 def fetch_source_identity(tag: str) -> tuple[str, str]:
-    commit_record = fetch_json(f"{API_COMMITS}/{tag}")
-    source_rev = commit_record.get("sha")
-    if not isinstance(source_rev, str) or COMMIT_RE.fullmatch(source_rev) is None:
-        raise UpdateError("GitHub returned an invalid Blood source commit")
+    source_rev = resolve_tag_commit(tag)
     archive_url = f"https://github.com/anomalyco/blood/archive/{source_rev}.tar.gz"
     archive = _fetch(
-        archive_url,
-        api=False,
-        allowed_hosts=SOURCE_HOSTS,
+        archive_url, api=False, allowed_hosts=SOURCE_HOSTS,
         max_bytes=MAX_SOURCE_ARCHIVE_BYTES,
     )
     if not isinstance(archive, bytes):
         raise UpdateError("Blood source archive fetch did not return bytes")
-    version = release_version(tag)
-    validate_compiler_source(archive, version)
+    validate_compiler_source(archive, release_version(tag))
     return source_rev, nix_unpack_hash(archive)
-
-
-def fetch_release(tag: str | None) -> dict[str, Any]:
-    """Fetch the latest release or one explicitly requested strict tag."""
-    if tag is None:
-        url = f"{API_RELEASES}/latest"
-    else:
-        release_version(tag)
-        url = f"{API_RELEASES}/tags/{tag}"
-    return fetch_json(url)
 
 
 def _api_digest(asset: dict[str, Any], name: str) -> str | None:
@@ -455,54 +478,44 @@ def _api_digest(asset: dict[str, Any], name: str) -> str | None:
 
 
 def _release_assets(release: dict[str, Any], tag: str) -> dict[str, dict[str, Any]]:
-    if release.get("draft") is not False:
-        raise UpdateError(f"release {tag} is a draft or has invalid draft metadata")
-    if release.get("prerelease") is not False:
-        raise UpdateError(
-            f"release {tag} is a prerelease or has invalid prerelease metadata"
-        )
+    if release.get("draft") is not False or release.get("prerelease") is not False:
+        raise UpdateError(f"release {tag} is a draft, prerelease, or has invalid metadata")
     if release.get("tag_name") != tag:
         raise UpdateError(
             f"GitHub returned a different tag than requested: {release.get('tag_name')!r}"
         )
-
-    expected_release_url = f"{RELEASES}/tag/{tag}"
-    if release.get("html_url") != expected_release_url:
+    if release.get("html_url") != f"{RELEASES}/tag/{tag}":
         raise UpdateError("release URL does not match the fixed upstream repository")
-
     raw_assets = release.get("assets")
     if not isinstance(raw_assets, list):
         raise UpdateError(f"release {tag} has no valid assets list")
-    required_names = {"SHA256SUMS.txt"}
-    required_names.update(
-        f"blood-{tag[1:]}-{asset_suffix}.tar.gz"
-        for _, asset_suffix in REQUIRED_ASSETS.values()
-    )
+    version = release_version(tag)
+    expected_names = [f"blood-{version}-{suffix}.tar.gz" for suffix in SYSTEM_ASSETS.values()]
+    required_names = {"SHA256SUMS.txt", *expected_names}
     selected: dict[str, dict[str, Any]] = {}
     counts = dict.fromkeys(required_names, 0)
     for asset in raw_assets:
-        if not isinstance(asset, dict):
+        if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
             raise UpdateError("release contains a malformed asset record")
-        if not isinstance(asset.get("name"), str):
-            raise UpdateError("release contains a malformed asset name")
-        name = asset.get("name")
+        name = asset["name"]
         if name not in required_names:
             continue
         counts[name] += 1
         selected[name] = asset
-    for name, count in counts.items():
-        if count != 1:
-            raise UpdateError(
-                f"expected exactly one release asset named {name}, found {count}"
-            )
-
-    for name, asset in selected.items():
-        expected_url = (
-            f"https://github.com/anomalyco/blood/releases/download/{tag}/{name}"
+    if counts["SHA256SUMS.txt"] != 1:
+        raise UpdateError(
+            f"expected exactly one release asset named SHA256SUMS.txt, found {counts['SHA256SUMS.txt']}"
         )
-        if asset.get("browser_download_url") != expected_url:
-            raise UpdateError(f"unexpected download URL for release asset {name}")
-        _api_digest(asset, name)
+    for name in expected_names:
+        if counts[name] > 1:
+            raise UpdateError(f"expected at most one release asset named {name}, found {counts[name]}")
+        if counts[name] == 1:
+            asset = selected[name]
+            if asset.get("browser_download_url") != f"{RELEASES}/download/{tag}/{name}":
+                raise UpdateError(f"unexpected download URL for release asset {name}")
+            _api_digest(asset, name)
+    if not any(counts[name] == 1 for name in expected_names):
+        raise UpdateError(f"release {tag} has no recognized Linux archive asset")
     return selected
 
 
@@ -521,255 +534,188 @@ def _parse_checksums(text: str) -> dict[str, str]:
     return checksums
 
 
-def package_version_and_hashes(text: str) -> tuple[str, dict[str, str]]:
-    versions = list(re.finditer(r'(?m)^  version = "([^"]+)";$', text))
-    if len(versions) != 1:
-        raise UpdateError("expected exactly one inline Blood version in package.nix")
-    version = versions[0].group(1)
-    version_tuple(version)
-
-    hashes: dict[str, str] = {}
-    for system, (arch, _) in REQUIRED_ASSETS.items():
-        blocks = list(
-            re.finditer(
-                rf"(?ms)^    {re.escape(system)} = \{{\n(.*?)^    \}};",
-                text,
-            )
-        )
-        if len(blocks) != 1:
-            raise UpdateError(f"expected exactly one source block for {system}")
-        body = blocks[0].group(1)
-        arch_fields = re.findall(r'(?m)^      arch = "([^"]+)";$', body)
-        hash_fields = re.findall(r'(?m)^      hash = "([^"]+)";$', body)
-        if arch_fields != [arch] or len(hash_fields) != 1:
-            raise UpdateError(f"unexpected source fields for {system}")
-        if not hash_fields[0].startswith("sha256-"):
-            raise UpdateError(f"invalid SRI hash for {system}")
-        try:
-            digest_bytes = base64.b64decode(
-                hash_fields[0].removeprefix("sha256-"), validate=True
-            )
-        except ValueError as error:
-            raise UpdateError(f"invalid SRI hash for {system}") from error
-        if len(digest_bytes) != 32:
-            raise UpdateError(f"invalid SRI hash for {system}")
-        hashes[system] = hash_fields[0]
-    return version, hashes
-
-
-def package_source_metadata(text: str) -> tuple[str, str]:
-    source_revs = re.findall(r'(?m)^  sourceRev = "([^"]+)";$', text)
-    source_hashes = re.findall(r'(?m)^  sourceHash = "([^"]+)";$', text)
-    if len(source_revs) != 1 or COMMIT_RE.fullmatch(source_revs[0]) is None:
-        raise UpdateError(
-            "expected exactly one valid inline Blood sourceRev in package.nix"
-        )
-    if len(source_hashes) != 1 or not valid_sri(source_hashes[0]):
-        raise UpdateError(
-            "expected exactly one valid inline Blood sourceHash in package.nix"
-        )
-
-    integer_fields = {
-        "bloodPackageLockSchema": PACKAGE_LOCK_SCHEMA,
-        "bloodPackageCacheSchema": PACKAGE_CACHE_SCHEMA,
-    }
-    for name, supported in integer_fields.items():
-        fields = re.findall(rf"(?m)^    {name} = ([0-9]+);$", text)
-        if len(fields) != 1 or int(fields[0]) != supported:
-            actual = fields[0] if len(fields) == 1 else "missing or duplicate"
-            raise UpdateError(f"package.nix declares unsupported {name} {actual}")
-
-    string_fields = {
-        "bloodPackageGitReceiptDomain": PACKAGE_GIT_RECEIPT_DOMAIN,
-        "bloodPackageTagReceiptDomain": PACKAGE_TAG_RECEIPT_DOMAIN,
-        "bloodPackageWorkspaceReceiptDomain": PACKAGE_WORKSPACE_RECEIPT_DOMAIN,
-    }
-    for name, expected_domain in string_fields.items():
-        fields = re.findall(rf'(?m)^    {name} = "([^"]+)";$', text)
-        if fields != [expected_domain]:
-            raise UpdateError(f"package.nix declares unsupported {name}")
-    return source_revs[0], source_hashes[0]
-
-
-def rewrite_package(
-    text: str,
-    version: str,
-    hashes: dict[str, str],
-    source_rev: str,
-    source_hash: str,
-) -> str:
-    """Replace the release version, source pin, and supported archive hashes."""
-    version_tuple(version)
-    if set(hashes) != set(REQUIRED_ASSETS):
-        raise UpdateError(
-            "candidate does not contain exactly the supported system hashes"
-        )
-    if COMMIT_RE.fullmatch(source_rev) is None or not valid_sri(source_hash):
-        raise UpdateError("candidate contains invalid Blood source identity")
-    package_version_and_hashes(text)
-    package_source_metadata(text)
-    edits: list[tuple[int, int, str]] = []
-
-    inline_values = {
-        "version": (r'(?m)^  version = "([^"]+)";$', version),
-        "sourceRev": (r'(?m)^  sourceRev = "([^"]+)";$', source_rev),
-        "sourceHash": (r'(?m)^  sourceHash = "([^"]+)";$', source_hash),
-    }
-    for name, (pattern, replacement) in inline_values.items():
-        matches = list(re.finditer(pattern, text))
-        if len(matches) != 1:
-            raise UpdateError(
-                f"missing or duplicate inline {name} while preparing update"
-            )
-        match = matches[0]
-        edits.append((match.start(1), match.end(1), replacement))
-
-    for system in REQUIRED_ASSETS:
-        block_match = re.search(
-            rf"(?ms)^    {re.escape(system)} = \{{\n(.*?)^    \}};",
-            text,
-        )
-        if block_match is None:
-            raise UpdateError(f"missing source block for {system}")
-        hash_match = re.search(r'(?m)^      hash = "([^"]+)";$', block_match.group(1))
-        if hash_match is None:
-            raise UpdateError(f"missing source hash for {system}")
-        start = block_match.start(1) + hash_match.start(1)
-        end = block_match.start(1) + hash_match.end(1)
-        edits.append((start, end, hashes[system]))
-
-    result = text
-    for start, end, replacement in sorted(edits, reverse=True):
-        result = result[:start] + replacement + result[end:]
-    package_version_and_hashes(result)
-    package_source_metadata(result)
-    return result
-
-
-def prepare_update(
-    package_text: str,
+def prepare_candidate(
     release: dict[str, Any],
+    existing: dict[str, Any] | None,
     *,
     read_asset: Any,
     hash_asset: Any,
-    source_identity: Any = None,
+    source_identity: Any,
+    enable_builder: bool = False,
 ) -> Proposal:
-    """Validate release metadata, source compatibility, and both archive hashes."""
-    old_version, old_hashes = package_version_and_hashes(package_text)
-    current_source_rev, current_source_hash = package_source_metadata(package_text)
+    """Verify one release against all available evidence and build its manifest."""
     tag = release.get("tag_name")
     if not isinstance(tag, str):
         raise UpdateError("release has no valid tag_name")
-    new_version = release_version(tag)
-    current_order = version_tuple(old_version)
-    candidate_order = version_tuple(new_version)
+    version = release_version(tag)
     release_url = f"{RELEASES}/tag/{tag}"
-
     assets = _release_assets(release, tag)
-    if candidate_order < current_order:
-        return Proposal(
-            "older-release",
-            old_version,
-            new_version,
-            release_url,
-            (),
-            current_source_rev,
-            current_source_hash,
-            package_text,
-        )
     sums_asset = assets["SHA256SUMS.txt"]
     sums_url = str(sums_asset["browser_download_url"])
     sums_raw = read_asset(sums_url)
     if not isinstance(sums_raw, bytes):
         raise UpdateError("checksum asset fetch did not return bytes")
     sums_api_digest = _api_digest(sums_asset, "SHA256SUMS.txt")
-    sums_actual_digest = hashlib.sha256(sums_raw).hexdigest()
-    if sums_api_digest is not None and sums_actual_digest != sums_api_digest:
+    if sums_api_digest is not None and hashlib.sha256(sums_raw).hexdigest() != sums_api_digest:
         raise UpdateError("SHA256SUMS.txt does not match its GitHub API digest")
     try:
-        sums_text = sums_raw.decode("utf-8")
+        checksums = _parse_checksums(sums_raw.decode("utf-8"))
     except UnicodeDecodeError as error:
         raise UpdateError("SHA256SUMS.txt is not UTF-8") from error
-    checksums = _parse_checksums(sums_text)
 
     digests: list[AssetDigest] = []
-    next_hashes: dict[str, str] = {}
-    for system, (_, asset_suffix) in REQUIRED_ASSETS.items():
-        name = f"blood-{new_version}-{asset_suffix}.tar.gz"
+    platforms: dict[str, Any] = {}
+    existing_platforms = existing.get("platforms", {}) if isinstance(existing, dict) else {}
+    for system, suffix in SYSTEM_ASSETS.items():
+        if system not in ("x86_64-linux", "aarch64-linux"):
+            continue
+        name = f"blood-{version}-{suffix}.tar.gz"
+        if name not in assets:
+            if system in existing_platforms:
+                raise UpdateError(f"retained release {version} lost asset {name}")
+            continue
         if name not in checksums:
             raise UpdateError(f"SHA256SUMS.txt has no entry for {name}")
         checksum = checksums[name]
         asset = assets[name]
         api_digest = _api_digest(asset, name)
         if api_digest is not None and checksum != api_digest:
-            raise UpdateError(
-                f"GitHub API digest disagrees with SHA256SUMS.txt for {name}"
-            )
-
+            raise UpdateError(f"GitHub API digest disagrees with SHA256SUMS.txt for {name}")
         expected_sri = hex_to_sri(checksum)
-        if candidate_order > current_order:
-            actual_digest = hash_asset(str(asset["browser_download_url"]))
-            if (
-                not isinstance(actual_digest, str)
-                or HEX_RE.fullmatch(actual_digest) is None
-            ):
+        expected_platform = expected_asset_url(version, system)
+        old_platform = existing_platforms.get(system)
+        if existing is not None and old_platform is not None:
+            if old_platform.get("url") != expected_platform or old_platform.get("hash") != expected_sri:
+                raise UpdateError(
+                    f"same-tag integrity anomaly for {name}: published asset differs from retained manifest"
+                )
+            if api_digest is None:
+                actual = hash_asset(asset["browser_download_url"])
+                if not isinstance(actual, str) or actual.lower() != checksum:
+                    raise UpdateError(
+                        f"same-tag integrity anomaly for {name}: downloaded archive digest changed"
+                    )
+        else:
+            actual = hash_asset(asset["browser_download_url"])
+            if not isinstance(actual, str) or HEX_RE.fullmatch(actual) is None:
                 raise UpdateError(f"could not calculate raw archive SHA-256 for {name}")
-            if actual_digest.lower() != checksum:
+            if actual.lower() != checksum:
                 raise UpdateError(
                     f"downloaded archive SHA-256 disagrees with SHA256SUMS.txt for {name}"
                 )
-        elif expected_sri != old_hashes[system]:
-            raise UpdateError(
-                f"same-tag integrity anomaly for {name}: published digest differs from package.nix"
-            )
-        elif api_digest is None:
-            actual_digest = hash_asset(str(asset["browser_download_url"]))
-            if not isinstance(actual_digest, str) or actual_digest.lower() != checksum:
-                raise UpdateError(
-                    f"same-tag integrity anomaly for {name}: archive digest changed"
-                )
-
-        next_hashes[system] = expected_sri
+        platforms[system] = {
+            "url": expected_platform,
+            "hash": expected_sri,
+        }
         digests.append(AssetDigest(system, name, checksum, expected_sri, api_digest))
 
-    if source_identity is None:
-        source_identity = fetch_source_identity
     source_result = source_identity(tag)
     if (
         not isinstance(source_result, tuple)
         or len(source_result) != 2
         or not isinstance(source_result[0], str)
         or not isinstance(source_result[1], str)
+        or COMMIT_RE.fullmatch(source_result[0]) is None
+        or not valid_sri(source_result[1])
     ):
         raise UpdateError("Blood source identity fetch returned invalid metadata")
     source_rev, source_hash = source_result
-    if COMMIT_RE.fullmatch(source_rev) is None or not valid_sri(source_hash):
-        raise UpdateError("Blood source identity fetch returned invalid metadata")
-    if candidate_order == current_order and (
-        source_rev != current_source_rev or source_hash != current_source_hash
+    if existing is not None and (
+        existing.get("source", {}).get("rev") != source_rev
+        or existing.get("source", {}).get("hash") != source_hash
     ):
         raise UpdateError("same-tag integrity anomaly for Blood source identity")
 
-    updated_text = rewrite_package(
-        package_text, new_version, next_hashes, source_rev, source_hash
-    )
-    status = "update-available" if candidate_order > current_order else "no-update"
+    compatibility = {
+        "packageBuilder": False,
+        "offlineBuilds": False,
+        "lockSchemas": [],
+        "cacheSchemas": [],
+        "gitReceiptDomain": "",
+        "tagReceiptDomain": "",
+        "workspaceReceiptDomain": "",
+    }
+    if enable_builder:
+        # The source validator already passed during source_identity.
+        compatibility = {
+            "packageBuilder": True,
+            "offlineBuilds": True,
+            "lockSchemas": list(SUPPORTED_LOCK_SCHEMAS),
+            "cacheSchemas": list(SUPPORTED_CACHE_SCHEMAS),
+            "gitReceiptDomain": SUPPORTED_GIT_DOMAIN,
+            "tagReceiptDomain": SUPPORTED_TAG_DOMAIN,
+            "workspaceReceiptDomain": SUPPORTED_WORKSPACE_DOMAIN,
+        }
+    if existing is not None and not enable_builder:
+        retained = next(
+            (item.get("capabilities", {}) for item in existing_platforms.values()), compatibility
+        )
+        compatibility = {**compatibility, **retained}
+    if existing is not None:
+        for system in platforms:
+            retained = existing_platforms.get(system)
+            if retained is not None:
+                platforms[system]["capabilities"] = retained.get("capabilities", compatibility)
+        for system in platforms:
+            platforms[system].setdefault("capabilities", compatibility)
+    else:
+        for system in platforms:
+            platforms[system]["capabilities"] = compatibility
+
+    manifest = {
+        "schemaVersion": 1,
+        "version": version,
+        "tag": tag,
+        "channel": "stable",
+        "source": {"rev": source_rev, "hash": source_hash},
+        "platforms": platforms,
+        "incompatibilities": [],
+        "llvmMajor": 21,
+        "provenance": {
+            "releaseUrl": release_url,
+            "tag": tag,
+            "checksumFile": "SHA256SUMS.txt",
+            "sourceIdentity": "GitHub tag resolved to immutable commit; source archive version/schema checked; unpacked tree hashed with Nix",
+        },
+    }
+    try:
+        manifest = validate_manifest(manifest, f"{version}.json")
+    except RegistryError as error:
+        raise UpdateError(f"generated manifest is invalid: {error}") from error
+    if existing is not None:
+        same = all(
+            existing.get(key) == manifest.get(key)
+            for key in ("schemaVersion", "version", "tag", "channel", "source", "llvmMajor")
+        ) and set(existing.get("platforms", {})) == set(manifest["platforms"]) and all(
+            existing["platforms"][system].get("url") == manifest["platforms"][system]["url"]
+            and existing["platforms"][system].get("hash") == manifest["platforms"][system]["hash"]
+            for system in manifest["platforms"]
+        )
+        if not same:
+            raise UpdateError(f"retained Blood release {version} has different pins; refusing to overwrite it")
+        status = "no-update"
+    else:
+        status = "update-available"
     return Proposal(
-        status,
-        old_version,
-        new_version,
-        release_url,
-        tuple(digests),
-        source_rev,
-        source_hash,
-        updated_text,
+        status, existing.get("version") if isinstance(existing, dict) else None,
+        version, release_url, tuple(digests), source_rev, source_hash, manifest,
     )
 
 
-def validate_changed_files(paths: list[str]) -> None:
-    """Fail closed if an updater run would change anything outside package.nix."""
-    if paths != ["packages/blood/package.nix"]:
-        raise UpdateError(f"unexpected updater changed-file list: {paths!r}")
+def prepare_update(
+    release: dict[str, Any],
+    existing: dict[str, Any] | None = None,
+    *,
+    read_asset: Any,
+    hash_asset: Any,
+    source_identity: Any,
+    enable_builder: bool = False,
+) -> Proposal:
+    """Compatibility alias for callers preparing a single candidate."""
+    return prepare_candidate(
+        release, existing, read_asset=read_asset, hash_asset=hash_asset,
+        source_identity=source_identity, enable_builder=enable_builder,
+    )
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -788,247 +734,8 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def _manifest(proposal: Proposal, *, status: str, diff: str) -> dict[str, Any]:
-    changed = bool(diff)
-    return {
-        "status": status,
-        "old_version": proposal.old_version,
-        "new_version": proposal.new_version,
-        "source_rev": proposal.source_rev,
-        "source_hash": proposal.source_hash,
-        "release_url": proposal.release_url,
-        "assets": [
-            {
-                "system": asset.system,
-                "name": asset.asset,
-                "sha256": asset.sha256,
-                "sri": asset.sri,
-                "api_digest": asset.api_digest,
-            }
-            for asset in proposal.assets
-        ],
-        "changed_files": ["packages/blood/package.nix"] if changed else [],
-        "diff": diff,
-    }
-
-
-def run_update(
-    mode: str,
-    package_file: Path,
-    tag: str | None,
-    *,
-    release_fetcher: Any = None,
-    read_asset: Any = None,
-    hash_asset: Any = None,
-    source_identity: Any = None,
-) -> dict[str, Any]:
-    if mode not in {"check", "dry-run", "apply"}:
-        raise UpdateError(f"unsupported update mode: {mode}")
-    if tag is not None:
-        release_version(tag)
-    if release_fetcher is None:
-        release_fetcher = fetch_release
-    if read_asset is None:
-        read_asset = lambda url: _fetch(url, api=False, max_bytes=MAX_CHECKSUM_BYTES)
-    if hash_asset is None:
-        hash_asset = lambda url: _fetch(url, api=False, hash_only=True)
-
-    original = package_file.read_text(encoding="utf-8")
-    release = release_fetcher(tag)
-    proposal = prepare_update(
-        original,
-        release,
-        read_asset=read_asset,
-        hash_asset=hash_asset,
-        source_identity=source_identity,
-    )
-    if mode == "apply" and proposal.status == "older-release":
-        raise UpdateError("refusing to write a downgrade")
-
-    diff = "".join(
-        difflib.unified_diff(
-            original.splitlines(keepends=True),
-            proposal.updated_text.splitlines(keepends=True),
-            fromfile="packages/blood/package.nix",
-            tofile="packages/blood/package.nix",
-        )
-    )
-    if proposal.status == "older-release":
-        return _manifest(proposal, status="older-release", diff="")
-    if proposal.updated_text == original:
-        return _manifest(proposal, status="no-update", diff="")
-
-    validate_changed_files(["packages/blood/package.nix"])
-    if mode == "apply":
-        _atomic_write(package_file, proposal.updated_text)
-        return _manifest(proposal, status="updated", diff=diff)
-    return _manifest(proposal, status="update-available", diff=diff)
-
-
-def _eval_nix_json(path: Path) -> dict[str, Any]:
-    try:
-        result = subprocess.run(
-            ["nix", "eval", "--json", "--file", str(path.resolve())],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise UpdateError(f"could not evaluate Nix release metadata: {error}") from error
-    if result.returncode != 0:
-        raise UpdateError(f"could not evaluate {path}: {result.stderr.strip()}")
-    try:
-        data = json.loads(result.stdout)
-    except json.JSONDecodeError as error:
-        raise UpdateError(f"Nix returned invalid JSON for {path}") from error
-    if not isinstance(data, dict):
-        raise UpdateError(f"Nix metadata in {path} is not an attribute set")
-    return data
-
-
-def _validate_registry(registry: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    latest = registry.get("latest")
-    releases = registry.get("releases")
-    if not isinstance(latest, str) or not isinstance(releases, dict):
-        raise UpdateError("Blood release registry must contain latest and releases")
-    if latest not in releases:
-        raise UpdateError(f"Blood release registry latest {latest} is not retained")
-    for version, release in releases.items():
-        version_tuple(version)
-        if not isinstance(release, dict) or release.get("version") != version:
-            raise UpdateError(f"Blood release registry record does not match {version}")
-    return latest, releases
-
-
-def _baseline_package_text() -> str:
-    zero_hash = hex_to_sri("00" * 32)
-    return f'''{{
-  stdenvNoCC,
-}}
-let
-  version = "0.0.0";
-  sourceRev = "0000000000000000000000000000000000000000";
-  sourceHash = "{zero_hash}";
-  sources = {{
-    x86_64-linux = {{
-      arch = "x86_64";
-      hash = "{zero_hash}";
-    }};
-    aarch64-linux = {{
-      arch = "arm64";
-      hash = "{zero_hash}";
-    }};
-  }};
-in
-stdenvNoCC.mkDerivation {{
-  pname = "blood";
-  passthru = {{
-    bloodPackageLockSchema = {PACKAGE_LOCK_SCHEMA};
-    bloodPackageCacheSchema = {PACKAGE_CACHE_SCHEMA};
-    bloodPackageGitReceiptDomain = "{PACKAGE_GIT_RECEIPT_DOMAIN}";
-    bloodPackageTagReceiptDomain = "{PACKAGE_TAG_RECEIPT_DOMAIN}";
-    bloodPackageWorkspaceReceiptDomain = "{PACKAGE_WORKSPACE_RECEIPT_DOMAIN}";
-  }};
-}}
-'''
-
-
-def _record_from_proposal(proposal: Proposal) -> dict[str, Any]:
-    assets = {asset.system: asset for asset in proposal.assets}
-    if set(assets) != set(REQUIRED_ASSETS):
-        raise UpdateError("validated Blood release does not contain both supported archives")
-    sources = {
-        system: {"arch": arch, "hash": assets[system].sri}
-        for system, (arch, _) in REQUIRED_ASSETS.items()
-    }
-    return {
-        "version": proposal.new_version,
-        "sourceRev": proposal.source_rev,
-        "sourceHash": proposal.source_hash,
-        "sources": sources,
-        "llvmMajor": PACKAGE_LLVM_MAJOR,
-        "bloodPackageLockSchema": PACKAGE_LOCK_SCHEMA,
-        "bloodPackageCacheSchema": PACKAGE_CACHE_SCHEMA,
-        "bloodPackageGitReceiptDomain": PACKAGE_GIT_RECEIPT_DOMAIN,
-        "bloodPackageTagReceiptDomain": PACKAGE_TAG_RECEIPT_DOMAIN,
-        "bloodPackageWorkspaceReceiptDomain": PACKAGE_WORKSPACE_RECEIPT_DOMAIN,
-    }
-
-
-def _render_release_nix(release: dict[str, Any]) -> str:
-    lines = [
-        "{",
-        f'  version = "{release["version"]}";',
-        f'  sourceRev = "{release["sourceRev"]}";',
-        f'  sourceHash = "{release["sourceHash"]}";',
-        "  sources = {",
-    ]
-    for system, (arch, _) in REQUIRED_ASSETS.items():
-        source = release["sources"][system]
-        lines.extend(
-            [
-                f"    {system} = {{",
-                f'      arch = "{arch}";',
-                f'      hash = "{source["hash"]}";',
-                "    };",
-            ]
-        )
-    lines.extend(
-        [
-            "  };",
-            f'  llvmMajor = {release["llvmMajor"]};',
-            f'  bloodPackageLockSchema = {release["bloodPackageLockSchema"]};',
-            f'  bloodPackageCacheSchema = {release["bloodPackageCacheSchema"]};',
-            f'  bloodPackageGitReceiptDomain = "{release["bloodPackageGitReceiptDomain"]}";',
-            f'  bloodPackageTagReceiptDomain = "{release["bloodPackageTagReceiptDomain"]}";',
-            f'  bloodPackageWorkspaceReceiptDomain = "{release["bloodPackageWorkspaceReceiptDomain"]}";',
-            "}",
-            "",
-        ]
-    )
-    return "\n".join(lines)
-
-
-def _update_registry_text(text: str, version: str, latest: str) -> str:
-    version_tuple(version)
-    version_tuple(latest)
-    release_blocks = list(
-        re.finditer(r"(?ms)(^    releases = \{\n)(.*?)(^    \};)", text)
-    )
-    if len(release_blocks) != 1:
-        raise UpdateError("expected exactly one releases block in versions.nix")
-    block = release_blocks[0]
-    entry_pattern = re.compile(
-        r'^      "([0-9]+\.[0-9]+\.[0-9]+)" = import \.\/versions\/([0-9]+\.[0-9]+\.[0-9]+)\.nix;$'
-    )
-    entries: dict[str, str] = {}
-    for line in block.group(2).splitlines():
-        if not line.strip():
-            continue
-        match = entry_pattern.fullmatch(line)
-        if match is None or match.group(1) != match.group(2):
-            raise UpdateError("versions.nix contains an unsupported release entry")
-        key = match.group(1)
-        if key in entries:
-            raise UpdateError(f"versions.nix contains duplicate release {key}")
-        entries[key] = line
-    entries.setdefault(version, f'      "{version}" = import ./versions/{version}.nix;')
-    body = "\n".join(entries[key] for key in sorted(entries, key=version_tuple))
-    if body:
-        body += "\n"
-    updated = text[: block.start(2)] + body + text[block.end(2) :]
-    latest_pattern = re.compile(r'(?m)^    latest = "[0-9]+\.[0-9]+\.[0-9]+";$')
-    latest_matches = list(latest_pattern.finditer(updated))
-    if len(latest_matches) != 1:
-        raise UpdateError("expected exactly one latest pointer in versions.nix")
-    latest_line = f'    latest = "{latest}";'
-    match = latest_matches[0]
-    return updated[: match.start()] + latest_line + updated[match.end() :]
-
-
-def _registry_lock(path: Path):
-    identity = hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()
+def _registry_lock(versions_dir: Path):
+    identity = hashlib.sha256(str(versions_dir.resolve()).encode("utf-8")).hexdigest()
     lock_path = Path(tempfile.gettempdir()) / f"bloodwerk-nix-{identity}.lock"
     lock = lock_path.open("a+")
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -1063,8 +770,7 @@ def _diff_changes(changes: dict[Path, str], snapshots: dict[Path, bytes | None])
         after = updated.splitlines(keepends=True)
         output.extend(
             difflib.unified_diff(
-                before,
-                after,
+                before, after,
                 fromfile=str(path) if previous is not None else "/dev/null",
                 tofile=str(path),
             )
@@ -1072,86 +778,14 @@ def _diff_changes(changes: dict[Path, str], snapshots: dict[Path, bytes | None])
     return "".join(output)
 
 
-def _run_registry_update(
-    mode: str,
-    registry_file: Path,
-    versions_dir: Path,
-    tag: str | None,
-    keep_latest: bool,
-    *,
-    release_fetcher: Any,
-    read_asset: Any,
-    hash_asset: Any,
-    source_identity: Any,
-    registry_loader: Any,
-    release_loader: Any,
+def _proposal_report(
+    proposal: Proposal, *, root: Path, changed_files: list[str], diff: str, status: str
 ) -> dict[str, Any]:
-    registry_file = registry_file.resolve()
-    versions_dir = versions_dir.resolve()
-    original_registry = registry_file.read_bytes()
-    try:
-        registry_text = original_registry.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise UpdateError("versions.nix is not UTF-8") from error
-    latest, releases = _validate_registry(registry_loader(registry_file))
-    release = release_fetcher(tag)
-    release_tag = release.get("tag_name")
-    if not isinstance(release_tag, str):
-        raise UpdateError("release has no valid tag_name")
-    version = release_version(release_tag)
-    version_file = versions_dir / f"{version}.nix"
-    original_version_file = version_file.read_bytes() if version_file.exists() else None
-    proposal = prepare_update(
-        _baseline_package_text(),
-        release,
-        read_asset=read_asset,
-        hash_asset=hash_asset,
-        source_identity=source_identity,
-    )
-    candidate = _record_from_proposal(proposal)
-    existing = releases.get(version)
-    if existing is not None and existing != candidate:
-        raise UpdateError(
-            f"retained Blood release {version} has different pins; refusing to overwrite it"
-        )
-    if existing is None and original_version_file is not None:
-        try:
-            stored = release_loader(version_file)
-        except UpdateError:
-            raise
-        if stored != candidate:
-            raise UpdateError(
-                f"unregistered release file {version_file} has different pins; refusing to overwrite it"
-            )
-    latest_after = latest
-    if not keep_latest and version_tuple(version) > version_tuple(latest):
-        latest_after = version
-    updated_registry = _update_registry_text(registry_text, version, latest_after)
-    changes: dict[Path, str] = {}
-    snapshots: dict[Path, bytes | None] = {registry_file: original_registry}
-    if existing is None and original_version_file is None:
-        changes[version_file] = _render_release_nix(candidate)
-        snapshots[version_file] = None
-    if updated_registry != registry_text:
-        changes[registry_file] = updated_registry
-    diff = _diff_changes(changes, snapshots)
-    status = "updated" if mode == "apply" and changes else "update-available" if changes else "no-update"
-    if mode == "apply" and changes:
-        _atomic_publish(changes, snapshots)
-    relative_changes = []
-    root = Path(__file__).resolve().parents[2]
-    for path in changes:
-        try:
-            relative_changes.append(str(path.relative_to(root)))
-        except ValueError:
-            relative_changes.append(str(path))
-    relative_changes.sort()
     return {
         "status": status,
-        "old_version": latest,
-        "new_version": version,
-        "latest_after": latest_after,
-        "keep_latest": keep_latest,
+        "old_version": proposal.old_version,
+        "new_version": proposal.new_version,
+        "latest_after": proposal.new_version,
         "source_rev": proposal.source_rev,
         "source_hash": proposal.source_hash,
         "release_url": proposal.release_url,
@@ -1165,100 +799,301 @@ def _run_registry_update(
             }
             for asset in proposal.assets
         ],
-        "changed_files": relative_changes,
+        "changed_files": changed_files,
         "diff": diff,
     }
 
 
+def _validate_candidate(
+    release: dict[str, Any],
+    existing: dict[str, Any] | None,
+    *,
+    read_asset: Any,
+    hash_asset: Any,
+    source_identity: Any,
+    enable_builder: bool,
+) -> Proposal:
+    try:
+        return prepare_candidate(
+            release, existing, read_asset=read_asset, hash_asset=hash_asset,
+            source_identity=source_identity, enable_builder=enable_builder,
+        )
+    except RegistryError as error:
+        raise UpdateError(str(error)) from error
+
+
 def run_registry_update(
     mode: str,
-    registry_file: Path,
     versions_dir: Path,
     tag: str | None,
     *,
-    keep_latest: bool = False,
+    backfill: bool = False,
+    enable_builder: bool = False,
     release_fetcher: Any = None,
+    releases_lister: Any = None,
     read_asset: Any = None,
     hash_asset: Any = None,
     source_identity: Any = None,
-    registry_loader: Any = None,
-    release_loader: Any = None,
 ) -> dict[str, Any]:
+    """Discover, verify, and optionally atomically publish additive manifests."""
     if mode not in {"check", "dry-run", "apply"}:
         raise UpdateError(f"unsupported update mode: {mode}")
-    if tag is not None:
-        release_version(tag)
+    versions_dir = versions_dir.resolve()
+    root = Path(__file__).resolve().parents[2]
     if release_fetcher is None:
         release_fetcher = fetch_release
+    if releases_lister is None:
+        releases_lister = list_releases
     if read_asset is None:
         read_asset = lambda url: _fetch(url, api=False, max_bytes=MAX_CHECKSUM_BYTES)
     if hash_asset is None:
         hash_asset = lambda url: _fetch(url, api=False, hash_only=True)
     if source_identity is None:
         source_identity = fetch_source_identity
-    if registry_loader is None:
-        registry_loader = _eval_nix_json
-    if release_loader is None:
-        release_loader = _eval_nix_json
-    lock = _registry_lock(registry_file)
+    lock = _registry_lock(versions_dir)
     try:
-        return _run_registry_update(
-            mode,
-            registry_file,
-            versions_dir,
-            tag,
-            keep_latest,
-            release_fetcher=release_fetcher,
-            read_asset=read_asset,
-            hash_asset=hash_asset,
-            source_identity=source_identity,
-            registry_loader=registry_loader,
-            release_loader=release_loader,
+        try:
+            registry = load_registry(versions_dir)
+        except (OSError, RegistryError) as error:
+            raise UpdateError(f"invalid Blood registry: {error}") from error
+        existing_by_version: dict[str, dict[str, Any]] = registry["releases"]
+        current_latest: str | None = registry["latest"]
+
+        if mode == "check" and tag is None and not backfill:
+            discovered = releases_lister()
+            raw_tags = [item.get("tag_name") for item in discovered]
+            if any(not isinstance(item, str) for item in raw_tags):
+                raise UpdateError("discovered release has no valid tag_name")
+            versions = sorted(
+                (release_version(item) for item in raw_tags if isinstance(item, str)),
+                key=version_tuple,
+            )
+            new_versions = [version for version in versions if version not in existing_by_version]
+            return {
+                "status": "check",
+                "latest": current_latest,
+                "retained": sorted(existing_by_version, key=version_tuple),
+                "eligible": new_versions,
+                "latest_upstream": versions[-1] if versions else None,
+            }
+
+        if tag is not None:
+            selected_version = release_version(tag)
+            if version_tuple(selected_version) < MIN_LINUX_VERSION:
+                raise UpdateError(
+                    f"refusing unverified Linux release {selected_version}: releases before 0.0.24 require reviewed native validation"
+                )
+            releases = [release_fetcher(tag)]
+        elif backfill:
+            discovered = releases_lister()
+            by_version: dict[str, dict[str, Any]] = {}
+            for item in discovered:
+                item_tag = item.get("tag_name")
+                if not isinstance(item_tag, str):
+                    raise UpdateError("discovered release has no valid tag_name")
+                version = release_version(item_tag)
+                if version in by_version:
+                    raise UpdateError(f"duplicate discovered release {item_tag}")
+                by_version[version] = item
+            missing = [
+                version for version in sorted(by_version, key=version_tuple)
+                if version not in existing_by_version
+                and version_tuple(version) >= MIN_LINUX_VERSION
+                and (current_latest is None or version_tuple(version) < version_tuple(current_latest))
+            ]
+            if not missing:
+                return {"status": "no-update", "backfill_plan": [], "changed_files": [], "diff": ""}
+            if mode == "check" or mode == "dry-run":
+                return {
+                    "status": "backfill-plan",
+                    "latest": current_latest,
+                    "backfill_plan": missing,
+                    "changed_files": [],
+                    "diff": "",
+                }
+            releases = [by_version[version] for version in missing]
+        else:
+            discovered = releases_lister()
+            eligible: list[dict[str, Any]] = []
+            for item in discovered:
+                item_tag = item.get("tag_name")
+                if not isinstance(item_tag, str):
+                    raise UpdateError("discovered release has no valid tag_name")
+                release_version(item_tag)
+                eligible.append(item)
+            if not eligible:
+                return {"status": "no-update", "changed_files": [], "diff": ""}
+            latest_release = max(
+                (item for item in eligible if isinstance(item.get("tag_name"), str)),
+                key=lambda item: version_tuple(release_version(str(item["tag_name"]))),
+            )
+            latest_version = release_version(str(latest_release["tag_name"]))
+            if version_tuple(latest_version) < MIN_LINUX_VERSION:
+                raise UpdateError(
+                    f"refusing unverified Linux release {latest_version}: releases before 0.0.24 require reviewed native validation"
+                )
+            releases = [latest_release]
+
+        proposals: list[Proposal] = []
+        changes: dict[Path, str] = {}
+        snapshots: dict[Path, bytes | None] = {}
+        for release in releases:
+            release_tag = release.get("tag_name")
+            if not isinstance(release_tag, str):
+                raise UpdateError("release has no valid tag_name")
+            version = release_version(release_tag)
+            existing = existing_by_version.get(version)
+            if current_latest is not None and version_tuple(version) < version_tuple(current_latest) and existing is None and not backfill and tag is None:
+                raise UpdateError(f"refusing to add {version} below latest without --backfill or --tag")
+            proposal = _validate_candidate(
+                release, existing,
+                read_asset=read_asset, hash_asset=hash_asset,
+                source_identity=source_identity, enable_builder=enable_builder,
+            )
+            proposals.append(proposal)
+            if proposal.status == "update-available" and proposal.manifest is not None:
+                path = versions_dir / f"{version}.json"
+                if path.exists():
+                    raise UpdateError(f"unregistered release file already exists: {path}")
+                changes[path] = canonical_json(proposal.manifest)
+                snapshots[path] = None
+        diff = _diff_changes(changes, snapshots)
+        changed_files = sorted(
+            str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
+            for path in changes
         )
+        updated_proposals = [item for item in proposals if item.status == "update-available"]
+        if not changes:
+            subject = proposals[-1]
+            report = _proposal_report(subject, root=root, changed_files=[], diff="", status="no-update")
+            if len(proposals) > 1:
+                report["releases"] = [item.new_version for item in proposals]
+            return report
+        status = "updated" if mode == "apply" else "update-available"
+        if mode == "apply":
+            _atomic_publish(changes, snapshots)
+        subject = updated_proposals[-1]
+        report = _proposal_report(
+            subject, root=root, changed_files=changed_files, diff=diff, status=status
+        )
+        if len(proposals) > 1:
+            report["releases"] = [item.new_version for item in updated_proposals]
+        return report
     finally:
         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         lock.close()
 
 
+def verify_all_registry(
+    versions_dir: Path,
+    *,
+    remote: bool = False,
+    release_fetcher: Any = None,
+    read_asset: Any = None,
+    hash_asset: Any = None,
+    source_identity: Any = None,
+) -> dict[str, Any]:
+    """Validate committed manifests offline, optionally rechecking remote bytes."""
+    try:
+        registry = load_registry(versions_dir)
+    except (OSError, RegistryError) as error:
+        raise UpdateError(f"invalid Blood registry: {error}") from error
+    verified: list[str] = []
+    if remote:
+        if release_fetcher is None:
+            release_fetcher = fetch_release
+        if read_asset is None:
+            read_asset = lambda url: _fetch(url, api=False, max_bytes=MAX_CHECKSUM_BYTES)
+        if hash_asset is None:
+            hash_asset = lambda url: _fetch(url, api=False, hash_only=True)
+        if source_identity is None:
+            source_identity = fetch_source_identity
+        for version in registry["ordered"]:
+            manifest = registry["releases"][version]
+            tag = manifest["tag"]
+            proposal = _validate_candidate(
+                release_fetcher(tag), manifest,
+                read_asset=read_asset, hash_asset=hash_asset,
+                source_identity=source_identity, enable_builder=False,
+            )
+            if proposal.new_version != version:
+                raise UpdateError(f"remote verification returned an unexpected version for {version}")
+            verified.append(version)
+    return {
+        "status": "ok",
+        "verified": verified if remote else registry["ordered"],
+        "remote": remote,
+        "latest": registry["latest"],
+        "releases": len(registry["releases"]),
+    }
+
+
+def registry_catalog(versions_dir: Path) -> dict[str, Any]:
+    try:
+        registry = load_registry(versions_dir)
+    except (OSError, RegistryError) as error:
+        raise UpdateError(f"invalid Blood registry: {error}") from error
+    catalog: dict[str, Any] = {"latest": registry["latest"], "releases": {}}
+    for version in registry["ordered"]:
+        manifest = registry["releases"][version]
+        catalog["releases"][version] = {
+            "tag": manifest["tag"],
+            "channel": manifest["channel"],
+            "sourceRev": manifest["source"]["rev"],
+            "sourceHash": manifest["source"]["hash"],
+            "llvmMajor": manifest["llvmMajor"],
+            "platforms": {
+                system: {
+                    "url": platform["url"],
+                    "hash": platform["hash"],
+                    "capabilities": platform["capabilities"],
+                }
+                for system, platform in manifest["platforms"].items()
+            },
+            "incompatibilities": manifest["incompatibilities"],
+        }
+    return catalog
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Verify and append Blood release pins."
-    )
+    root = Path(__file__).resolve().parents[2]
+    parser = argparse.ArgumentParser(description="Verify and append Blood release manifests.")
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--check", action="store_const", const="check", dest="mode")
     modes.add_argument("--dry-run", action="store_const", const="dry-run", dest="mode")
     modes.add_argument("--apply", action="store_const", const="apply", dest="mode")
+    modes.add_argument("--verify-all", action="store_true")
+    modes.add_argument("--list", action="store_true")
     parser.add_argument("--tag", help="select one exact upstream tag, such as v0.0.29")
+    parser.add_argument("--backfill", action="store_true", help="plan historical releases; writes only with --apply")
+    parser.add_argument("--remote", action="store_true", help="with --verify-all, recheck remote metadata and bytes")
+    parser.add_argument("--enable-builder", action="store_true", help="advertise builder capabilities only after native validation")
+    parser.add_argument("--keep-latest", action="store_true", help="deprecated: latest is always derived numerically")
+    parser.add_argument("--verify-all-remote", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
-        "--keep-latest",
-        action="store_true",
-        help="append the release without changing the registry latest pointer",
+        "--versions-dir", type=Path, default=root / "packages/blood/versions"
     )
-    root = Path(__file__).resolve().parents[2]
-    parser.add_argument(
-        "--registry-file",
-        type=Path,
-        default=root / "packages/blood/versions.nix",
-    )
-    parser.add_argument(
-        "--versions-dir",
-        type=Path,
-        default=root / "packages/blood/versions",
-    )
+    parser.add_argument("--registry-file", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.registry_file is not None:
+        parser.error("--registry-file is no longer used; manifests live in --versions-dir")
     try:
-        result = run_registry_update(
-            args.mode,
-            args.registry_file,
-            args.versions_dir,
-            args.tag,
-            keep_latest=args.keep_latest,
-        )
+        if args.list:
+            result = registry_catalog(args.versions_dir)
+        elif args.verify_all:
+            result = verify_all_registry(
+                args.versions_dir, remote=args.remote or args.verify_all_remote
+            )
+        else:
+            result = run_registry_update(
+                str(args.mode),
+                args.versions_dir,
+                args.tag,
+                backfill=args.backfill,
+                enable_builder=args.enable_builder,
+            )
     except (OSError, UpdateError) as error:
-        print(
-            json.dumps({"status": "error", "error": str(error)}, indent=2),
-            file=sys.stderr,
-        )
+        print(json.dumps({"status": "error", "error": str(error)}, indent=2), file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2))
     return 0

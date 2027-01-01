@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "channel": {
+      "const": "stable"
+    },
+    "incompatibilities": {
+      "type": "array"
+    },
+    "llvmMajor": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "platforms": {
+      "type": "object"
+    },
+    "provenance": {
+      "type": "object"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "source": {
+      "type": "object"
+    },
+    "tag": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "version",
+    "tag",
+    "channel",
+    "source",
+    "platforms",
+    "incompatibilities",
+    "llvmMajor",
+    "provenance"
+  ],
+  "title": "Blood release manifest",
+  "type": "object"
+}
