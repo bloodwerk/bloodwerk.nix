@@ -34,6 +34,13 @@ else
       src = "${fixtures}/app";
     };
 
+    fixedCompiler = buildBloodPackage {
+      pname = "blood-builder-fixed-compiler";
+      version = "0.1.0";
+      src = "${fixtures}/app";
+      blood = pkgs.blood_0_0_30;
+    };
+
     library = buildBloodPackage {
       pname = "blood-builder-library";
       version = "0.1.0";
@@ -184,6 +191,7 @@ else
       }).drvPath
     );
   in
+  assert fixedCompiler.passthru.compiler.drvPath == pkgs.blood_0_0_30.drvPath;
   assert !staleCommit.success;
   assert !unsupportedSchema.success;
   assert !unsupportedLockSchema.success;
@@ -193,6 +201,7 @@ else
     {
       nativeBuildInputs = [
         application
+        fixedCompiler
         library
         workspace
         native
@@ -204,6 +213,7 @@ else
     }
     ''
       test "$(blood-builder-app)" = "hello from bloodwerk"
+      test "$(blood-builder-fixed-compiler)" = "hello from bloodwerk"
       test "$(blood-builder-workspace)" = "area=12"
       grep -E '^crc [0-9]+$' <(blood-builder-native)
       test "$(blood-builder-external)" = "hello from http_app"
