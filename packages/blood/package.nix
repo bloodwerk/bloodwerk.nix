@@ -7,27 +7,21 @@
   makeWrapper,
   clang,
   lld,
-  llvmPackages_21,
+  llvmPackages,
+  release,
 }:
 let
-  version = "0.0.30";
-  sourceRev = "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309";
-  sourceHash = "sha256-mNEDNGkjpdnr6GSf2+1aE/WUVuHYuYtnAm8KtZ4uTrk=";
+  inherit (release)
+    version
+    sourceRev
+    sourceHash
+    sources
+    ;
   source = fetchFromGitHub {
     owner = "anomalyco";
     repo = "blood";
     rev = sourceRev;
     hash = sourceHash;
-  };
-  sources = {
-    x86_64-linux = {
-      arch = "x86_64";
-      hash = "sha256-Y0cJpd89zqC2kirW1IxCbP6SmH8UV8ShPmeKtJFc8as=";
-    };
-    aarch64-linux = {
-      arch = "arm64";
-      hash = "sha256-23VckSod5UFSuhy3vrzAz3JmNWQW308p5lDfO66Wo4c=";
-    };
   };
   binarySource = sources.${stdenvNoCC.hostPlatform.system};
 in
@@ -55,7 +49,7 @@ stdenvNoCC.mkDerivation {
     tar -xzf "$src" -C "$out/libexec/blood"
     autoPatchelf "$out/libexec/blood/blood" "$out/libexec/blood/blood-dev"
     wrapProgram "$out/libexec/blood/blood" \
-      --set-default BLOOD_LIBLLVM ${llvmPackages_21.llvm.lib}/lib/libLLVM.so \
+      --set-default BLOOD_LIBLLVM ${llvmPackages.llvm.lib}/lib/libLLVM.so \
       --prefix PATH : ${
         lib.makeBinPath [
           clang
@@ -63,7 +57,7 @@ stdenvNoCC.mkDerivation {
         ]
       }
     wrapProgram "$out/libexec/blood/blood-dev" \
-      --set-default BLOOD_LIBLLVM ${llvmPackages_21.llvm.lib}/lib/libLLVM.so \
+      --set-default BLOOD_LIBLLVM ${llvmPackages.llvm.lib}/lib/libLLVM.so \
       --prefix PATH : ${
         lib.makeBinPath [
           clang
@@ -101,11 +95,13 @@ stdenvNoCC.mkDerivation {
   passthru = {
     category = "Utilities";
     inherit sourceRev source;
-    bloodPackageLockSchema = 1;
-    bloodPackageCacheSchema = 3;
-    bloodPackageGitReceiptDomain = "blood.pkg.git.v3";
-    bloodPackageTagReceiptDomain = "blood.pkg.tag.v1";
-    bloodPackageWorkspaceReceiptDomain = "blood.pkg.ws-member.v2";
+    inherit (release)
+      bloodPackageLockSchema
+      bloodPackageCacheSchema
+      bloodPackageGitReceiptDomain
+      bloodPackageTagReceiptDomain
+      bloodPackageWorkspaceReceiptDomain
+      ;
   };
 
   meta = with lib; {

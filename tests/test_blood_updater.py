@@ -28,6 +28,10 @@ from scripts.updater.blood import (
     prepare_update,
     release_version,
     run_update,
+    run_registry_update,
+    _baseline_package_text,
+    _record_from_proposal,
+    _render_release_nix,
     validate_changed_files,
     validate_compiler_source,
     version_tuple,
@@ -649,6 +653,208 @@ class BloodUpdaterTests(unittest.TestCase):
             with self.assertRaisesRegex(UpdateError, "rate limit") as raised:
                 fetch_release(None)
         self.assertNotIn("secret-token", str(raised.exception))
+
+
+class VersionRegistryUpdaterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.old = {"x86_64-linux": "1" * 64, "aarch64-linux": "2" * 64}
+        self.new = {"x86_64-linux": "3" * 64, "aarch64-linux": "4" * 64}
+
+    def release_pins(
+        self, version: str, digests: dict[str, str], source_rev: str, source_hash: str
+    ) -> dict[str, Any]:
+        arches = {"x86_64-linux": "x86_64", "aarch64-linux": "arm64"}
+        return {
+            "version": version,
+            "sourceRev": source_rev,
+            "sourceHash": source_hash,
+            "sources": {
+                system: {"arch": arches[system], "hash": sri(digest)}
+                for system, digest in digests.items()
+            },
+            "llvmMajor": 21,
+            "bloodPackageLockSchema": 1,
+            "bloodPackageCacheSchema": 3,
+            "bloodPackageGitReceiptDomain": "blood.pkg.git.v3",
+            "bloodPackageTagReceiptDomain": "blood.pkg.tag.v1",
+            "bloodPackageWorkspaceReceiptDomain": "blood.pkg.ws-member.v2",
+        }
+
+    def make_fixture(
+        self,
+        root: Path,
+        *,
+        latest: str = "0.0.9",
+        existing: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[Path, Path, dict[str, Any]]:
+        versions_dir = root / "versions"
+        versions_dir.mkdir()
+        registry_file = root / "versions.nix"
+        entries = existing or {
+            "0.0.9": self.release_pins(
+                "0.0.9", self.old, OLD_SOURCE_REV, OLD_SOURCE_HASH
+            )
+        }
+        registry_file.write_text(
+            "let\n  registry = {\n"
+            f'    latest = "{latest}";\n'
+            "    releases = {\n"
+            + "".join(
+                f'      "{version}" = import ./versions/{version}.nix;\n'
+                for version in sorted(entries, key=version_tuple)
+            )
+            + "    };\n  };\nin registry\n",
+            encoding="utf-8",
+        )
+        return registry_file, versions_dir, {"latest": latest, "releases": entries}
+
+    def run_candidate(
+        self,
+        mode: str,
+        registry_file: Path,
+        versions_dir: Path,
+        registry: dict[str, Any],
+        version: str,
+        digests: dict[str, str],
+        *,
+        keep_latest: bool = False,
+        hash_asset: Callable[[str], str] | None = None,
+    ) -> dict[str, Any]:
+        release, checksums, _ = release_record(version, digests)
+        read_asset, default_hash_asset = fake_fetchers(checksums, digests)
+
+        def source_identity(tag: str) -> tuple[str, str]:
+            if tag in {"v0.0.8", "v0.0.9"}:
+                return OLD_SOURCE_REV, OLD_SOURCE_HASH
+            return NEW_SOURCE_REV, NEW_SOURCE_HASH
+
+        return run_registry_update(
+            mode,
+            registry_file,
+            versions_dir,
+            f"v{version}",
+            keep_latest=keep_latest,
+            release_fetcher=lambda _: release,
+            read_asset=read_asset,
+            hash_asset=hash_asset or default_hash_asset,
+            source_identity=source_identity,
+            registry_loader=lambda _: registry,
+            release_loader=lambda _: {},
+        )
+
+    def test_apply_appends_and_advances_latest_without_changing_old_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            registry_file, versions_dir, registry = self.make_fixture(Path(directory))
+            old_file = versions_dir / "0.0.9.nix"
+            old_file.write_text("immutable old release\n", encoding="utf-8")
+            old_bytes = old_file.read_bytes()
+            result = self.run_candidate(
+                "apply", registry_file, versions_dir, registry, "0.0.10", self.new
+            )
+            self.assertEqual(result["status"], "updated")
+            self.assertEqual(result["latest_after"], "0.0.10")
+            self.assertEqual(old_file.read_bytes(), old_bytes)
+            self.assertTrue((versions_dir / "0.0.10.nix").exists())
+            text = registry_file.read_text(encoding="utf-8")
+            self.assertLess(
+                text.index('"0.0.9" = import'), text.index('"0.0.10" = import')
+            )
+            self.assertIn('latest = "0.0.10";', text)
+
+    def test_keep_latest_appends_release_without_advancing_pointer(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            registry_file, versions_dir, registry = self.make_fixture(Path(directory))
+            result = self.run_candidate(
+                "apply",
+                registry_file,
+                versions_dir,
+                registry,
+                "0.0.10",
+                self.new,
+                keep_latest=True,
+            )
+            self.assertEqual(result["latest_after"], "0.0.9")
+            self.assertIn('"0.0.10" = import ./versions/0.0.10.nix;', registry_file.read_text())
+
+    def test_historical_import_does_not_move_latest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            registry_file, versions_dir, registry = self.make_fixture(Path(directory))
+            result = self.run_candidate(
+                "apply", registry_file, versions_dir, registry, "0.0.8", self.old
+            )
+            self.assertEqual(result["latest_after"], "0.0.9")
+            self.assertIn('"0.0.8" = import ./versions/0.0.8.nix;', registry_file.read_text())
+
+    def test_conflicting_retained_release_fails_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conflict = self.release_pins(
+                "0.0.10", self.old, NEW_SOURCE_REV, NEW_SOURCE_HASH
+            )
+            registry_file, versions_dir, registry = self.make_fixture(
+                root,
+                existing={
+                    "0.0.9": self.release_pins(
+                        "0.0.9", self.old, OLD_SOURCE_REV, OLD_SOURCE_HASH
+                    ),
+                    "0.0.10": conflict,
+                },
+            )
+            before = registry_file.read_bytes()
+            with self.assertRaisesRegex(UpdateError, "different pins"):
+                self.run_candidate(
+                    "apply", registry_file, versions_dir, registry, "0.0.10", self.new
+                )
+            self.assertEqual(registry_file.read_bytes(), before)
+            self.assertFalse((versions_dir / "0.0.10.nix").exists())
+
+    def test_failed_archive_verification_leaves_no_candidate_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            registry_file, versions_dir, registry = self.make_fixture(Path(directory))
+            before = registry_file.read_bytes()
+
+            def fail_arm(url: str) -> str:
+                if url.endswith("linux-arm64.tar.gz"):
+                    raise UpdateError("fixture archive failure")
+                return self.new["x86_64-linux"]
+
+            with self.assertRaisesRegex(UpdateError, "fixture archive failure"):
+                self.run_candidate(
+                    "apply",
+                    registry_file,
+                    versions_dir,
+                    registry,
+                    "0.0.10",
+                    self.new,
+                    hash_asset=fail_arm,
+                )
+            self.assertEqual(registry_file.read_bytes(), before)
+            self.assertFalse((versions_dir / "0.0.10.nix").exists())
+
+    def test_identical_retained_release_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            expected = self.release_pins(
+                "0.0.10", self.new, NEW_SOURCE_REV, NEW_SOURCE_HASH
+            )
+            registry_file, versions_dir, registry = self.make_fixture(
+                Path(directory),
+                latest="0.0.10",
+                existing={
+                    "0.0.9": self.release_pins(
+                        "0.0.9", self.old, OLD_SOURCE_REV, OLD_SOURCE_HASH
+                    ),
+                    "0.0.10": expected,
+                },
+            )
+            version_file = versions_dir / "0.0.10.nix"
+            version_file.write_text(_render_release_nix(expected), encoding="utf-8")
+            before = registry_file.read_bytes()
+            result = self.run_candidate(
+                "apply", registry_file, versions_dir, registry, "0.0.10", self.new
+            )
+            self.assertEqual(result["status"], "no-update")
+            self.assertEqual(result["changed_files"], [])
+            self.assertEqual(registry_file.read_bytes(), before)
 
 
 if __name__ == "__main__":

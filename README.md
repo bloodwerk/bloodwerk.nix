@@ -16,18 +16,53 @@ Nix packaging for [Blood](https://github.com/anomalyco/blood), the Blood languag
 - **Nix**: [packages/blood/package.nix](packages/blood/package.nix)
 
 </details>
+<details>
+<summary><strong>blood_0_0_29</strong> - Blood programming language compiler</summary>
+
+- **Source**: binary
+- **License**: MIT
+- **Homepage**: https://blood-lang.org
+- **Usage**: `nix run .#blood_0_0_29 -- --help`
+- **Nix**: [packages/blood/package.nix](packages/blood/package.nix)
+
+</details>
+<details>
+<summary><strong>blood_0_0_30</strong> - Blood programming language compiler</summary>
+
+- **Source**: binary
+- **License**: MIT
+- **Homepage**: https://blood-lang.org
+- **Usage**: `nix run .#blood_0_0_30 -- --help`
+- **Nix**: [packages/blood/package.nix](packages/blood/package.nix)
+
+</details>
+<details>
+<summary><strong>blood_latest</strong> - Blood programming language compiler</summary>
+
+- **Source**: binary
+- **License**: MIT
+- **Homepage**: https://blood-lang.org
+- **Usage**: `nix run .#blood_latest -- --help`
+- **Nix**: [packages/blood/package.nix](packages/blood/package.nix)
+
+</details>
 <!-- END GENERATED PACKAGE DOCS -->
 
 ## Install
 
+`blood` remains the rolling package and default output. `blood_latest` resolves to the currently selected latest release. Fixed aliases preserve the selected upstream release pins.
+
 ```sh
 nix run github:bloodwerk/bloodwerk.nix#blood -- --version
-nix profile install github:bloodwerk/bloodwerk.nix#blood
-nix build github:bloodwerk/bloodwerk.nix#blood
+nix run github:bloodwerk/bloodwerk.nix#blood_latest -- --version
+nix run github:bloodwerk/bloodwerk.nix#blood_0_0_30 -- --version
+nix profile install github:bloodwerk/bloodwerk.nix#blood_0_0_29
+nix build github:bloodwerk/bloodwerk.nix#blood_0_0_30
 ```
 
-The supported systems are `x86_64-linux` and `aarch64-linux`. The package patches the upstream compiler executables for NixOS and adds Clang and LLD to their runtime `PATH`, which Blood needs to build and run native programs. It does not require `nix-ld`, FHS compatibility or a global library-path setting.
+The current registry contains fixed releases `0.0.29` and `0.0.30`. The `0.0.29` historical candidate passed source and archive verification and x86_64 Linux install and smoke checks. Its native aarch64 Linux check is still pending. Do not merge or publish this candidate until that native CI job passes.
 
+All package aliases are exposed on `x86_64-linux` and `aarch64-linux`. A fixed alias pins Blood's upstream source and binary artifacts, not the complete Nix environment. Commit your downstream `flake.lock` to pin nixpkgs and the Bloodwerk flake revision. Different compiler versions install the same executable names, so use separate profiles or development shells when you need more than one version.
 ## Use from a flake or NixOS
 
 Add the flake as an input:
@@ -39,7 +74,7 @@ inputs.bloodwerk = {
 };
 ```
 
-Use the package directly with `bloodwerk.packages.${system}.blood`, or enable the existing overlay in a NixOS configuration:
+Use a package directly with `bloodwerk.packages.${system}.blood_0_0_30`, or enable the overlay in a NixOS configuration:
 
 ```nix
 {
@@ -47,6 +82,7 @@ Use the package directly with `bloodwerk.packages.${system}.blood`, or enable th
   environment.systemPackages = [ pkgs.blood ];
 }
 ```
+The overlay exports `blood`, `blood_latest`, and each supported fixed `blood_<major>_<minor>_<patch>` alias. `pkgs.blood` remains the rolling default.
 
 A downstream `flake.lock` pins the exact Bloodwerk revision. Updating this repository does not update a locked downstream input automatically. To roll back a Nix profile, run `nix profile rollback`. To restore a downstream flake, restore the previous `bloodwerk` entry in its `flake.lock` and rebuild.
 
@@ -63,13 +99,13 @@ blood new hello
 cd hello
 ```
 
-Add `toolchain: "0.0.28"` inside the `Package { ... }` block, replacing the version with the one reported by `blood --version`. With a matching pin, `BLOOD_OFFLINE=1 blood check` uses the installed compiler. A pin for an unavailable compiler fails instead of silently downloading another toolchain.
+Add `toolchain: "0.0.30"` inside the `Package { ... }` block, replacing the version with the one reported by `blood --version`. With a matching pin, `BLOOD_OFFLINE=1 blood check` uses the installed compiler. A pin for an unavailable compiler fails instead of silently downloading another toolchain.
 
 The native smoke check exercises `blood check`, `blood test`, `blood build`, and `blood run`, including an invalid source file. Native builds use Nix-provided Clang and LLD. Direct Blood CLI workflows still use Blood's package manager and its own cache/network policy. The Nix package builder below instead prepares pinned dependencies before running the compiler offline.
 
 ## Build Blood packages with Nix
 
-The overlay provides `pkgs.buildBloodPackage` for Blood applications and libraries. It runs checks and builds with the packaged compiler, prepares locked dependencies in a build-local cache, and invokes Blood in offline mode.
+The overlay provides `pkgs.buildBloodPackage` for Blood applications and libraries. It runs checks and builds with `pkgs.blood` by default. Set `blood = pkgs.blood_0_0_30;` to select a fixed compiler; the builder uses that compiler and its matching package protocol metadata throughout.
 
 ```nix
 {
@@ -77,6 +113,7 @@ The overlay provides `pkgs.buildBloodPackage` for Blood applications and librari
   environment.systemPackages = [
     (pkgs.buildBloodPackage {
       pname = "hello-blood";
+      blood = pkgs.blood_0_0_30;
       version = "0.1.0";
       src = ./.;
       entry = "app.main";
@@ -92,7 +129,7 @@ The builder currently supports Blood package-lock schema 1, applications, librar
 
 ## Release updates and verification
 
-The updater checks GitHub's latest published Blood release, rejects drafts and prereleases, validates the exact Linux assets and `SHA256SUMS.txt`, compares GitHub API digests, then independently hashes each archive. It also resolves the release tag to an immutable Blood source commit, verifies the source version, lock schema, and package-cache receipt formats, and calculates the unpacked source hash with Nix. The inline compiler version, source commit and source hash, and both platform binary hashes are updated together. Unsupported source formats fail closed.
+The updater discovers stable Blood releases and verifies the exact source tag, supported release compatibility metadata, both Linux archives, GitHub asset digests, and `SHA256SUMS.txt`. It computes Nix-compatible source and archive hashes. A new release is stored in `packages/blood/versions/<version>.nix` and appended to `packages/blood/versions.nix`; existing records cannot be replaced with different pins. The latest pointer advances only for a newer stable release. Historical imports use `--keep-latest`. Writes are serialized and publish the version file and registry atomically. The custom updater is required because `nix-update` cannot safely manage the multi-architecture archive pins, source metadata, and append-only registry together.
 
 From a checkout:
 
@@ -101,10 +138,10 @@ nix develop
 python3 packages/blood/update.py --check
 python3 packages/blood/update.py --dry-run
 python3 packages/blood/update.py --apply
-python3 packages/blood/update.py --apply --tag v0.0.29
+python3 packages/blood/update.py --apply --tag v0.0.29 --keep-latest
 ```
 
-The scheduled workflow polls every six hours and validates candidates on native x86_64 and ARM64 Linux runners. It opens or updates one `automation/blood-update` pull request after validation. Merge remains manual. Configure the repository secret `BLOODWERK_BOT_TOKEN` with a narrowly scoped fine-grained token that can write contents and pull requests if automatic PR publication is wanted. Without it, discovery and native validation still run and the workflow reports that no PR was created. A manual workflow dispatch supports an explicit tag and a validation-only dry run.
+The scheduled workflow polls every six hours and serializes updater runs. Candidate changes are validated with native x86_64 and aarch64 Linux builds, package install checks, and integration tests before the workflow creates or updates the `automation/blood-update` pull request. Merge remains manual. Configure the repository secret `BLOODWERK_BOT_TOKEN` with a narrowly scoped fine-grained token that can write contents and pull requests if automatic PR publication is wanted. Without it, discovery and native validation still run and the workflow reports that no PR was created. Manual dispatch supports an exact release tag, `keep_latest`, and validation-only `dry_run` inputs. See [release maintenance](docs/release-maintenance.md) for workflow behavior and safety details.
 
 GitHub's asset digests and the release checksum file are consistency checks, not proof of publisher identity. This repository does not claim that upstream release attestations or signatures were verified. Blood is pre-alpha; upstream warns that its crypto and TLS implementations are unaudited and should not be used in production.
 

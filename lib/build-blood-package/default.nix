@@ -6,6 +6,7 @@
 }:
 
 let
+  defaultBlood = blood;
   lockReader = import ./lock.nix { inherit lib; };
   officialUrl = "https://github.com/anomalyco/blood.git";
   cacheSchema = 3;
@@ -95,6 +96,7 @@ args@{
   lockFile ? null,
   entry ? null,
   kind ? "application",
+  blood ? defaultBlood,
   compiler ? blood,
   doCheck ? true,
   meta ? { },
@@ -179,6 +181,7 @@ else
       "entry"
       "kind"
       "compiler"
+      "blood"
       "passthru"
     ]
     // {

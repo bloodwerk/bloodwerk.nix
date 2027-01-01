@@ -56,7 +56,12 @@ let
           metadata = if pkg != null then extractMetadata pkg else null;
         in
         # Filter out packages with hideFromDocs = true or no mainProgram
-        if metadata != null && !(metadata.hideFromDocs or false) && (metadata.hasMainProgram or false) then
+        if
+          metadata != null
+          && name != "default"
+          && !(metadata.hideFromDocs or false)
+          && (metadata.hasMainProgram or false)
+        then
           metadata
         else
           null;

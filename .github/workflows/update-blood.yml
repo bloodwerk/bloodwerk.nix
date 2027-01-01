@@ -9,6 +9,11 @@ on:
         description: Optional Blood release tag, for example v0.0.29
         required: false
         type: string
+      keep_latest:
+        description: Append the selected release without advancing the latest alias
+        required: false
+        default: false
+        type: boolean
       dry_run:
         description: Validate the candidate without creating or updating a pull request
         required: false
@@ -46,15 +51,18 @@ jobs:
         id: result
         env:
           BLOOD_TAG: ${{ inputs.tag }}
+          BLOOD_KEEP_LATEST: ${{ inputs.keep_latest }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          args=(--apply)
           if [[ -n "$BLOOD_TAG" ]]; then
-            nix develop --command python3 packages/blood/update.py --apply --tag "$BLOOD_TAG" \
-              > "$RUNNER_TEMP/blood-update.json"
-          else
-            nix develop --command python3 packages/blood/update.py --apply \
-              > "$RUNNER_TEMP/blood-update.json"
+            args+=(--tag "$BLOOD_TAG")
           fi
+          if [[ "$BLOOD_KEEP_LATEST" == true ]]; then
+            args+=(--keep-latest)
+          fi
+          nix develop --command python3 packages/blood/update.py "${args[@]}" \
+            > "$RUNNER_TEMP/blood-update.json"
           cat "$RUNNER_TEMP/blood-update.json"
           status=$(jq -r '.status' "$RUNNER_TEMP/blood-update.json")
           if [[ "$status" == updated ]]; then
@@ -67,14 +75,29 @@ jobs:
       - name: Prepare validated patch artifact
         if: steps.result.outputs.changed == 'true'
         run: |
-          changed_files=$(git diff --name-only)
-          if [[ "$changed_files" != packages/blood/package.nix ]]; then
-            printf 'Unexpected changed files: %s\n' "$changed_files" >&2
+          manifest="$RUNNER_TEMP/blood-update.json"
+          version=$(jq -r '.new_version' "$manifest")
+          version_file="packages/blood/versions/$version.nix"
+          mapfile -t changed_files < <(jq -r '.changed_files[]' "$manifest")
+          expected_files=$(printf '%s\n' packages/blood/versions.nix "$version_file" | sort)
+          actual_manifest_files=$(printf '%s\n' "${changed_files[@]}" | sort)
+          if [[ "$actual_manifest_files" != "$expected_files" ]]; then
+            printf 'Unexpected manifest files:\n%s\n' "$actual_manifest_files" >&2
             exit 1
           fi
-          git diff --check
-          git diff --exit-code -- flake.lock
-          git diff --binary -- packages/blood/package.nix > "$RUNNER_TEMP/blood-update.patch"
+          git add -- "${changed_files[@]}"
+          nix fmt
+          git add -- "${changed_files[@]}"
+          actual_staged_files=$(git diff --cached --name-only | sort)
+          actual_worktree_files=$(git diff --name-only | sort)
+          if [[ "$actual_staged_files" != "$expected_files" || -n "$actual_worktree_files" ]]; then
+            printf 'Unexpected staged files:\n%s\nUnstaged files:\n%s\n' \
+              "$actual_staged_files" "$actual_worktree_files" >&2
+            exit 1
+          fi
+          git diff --cached --check
+          git diff --cached --exit-code -- flake.lock
+          git diff --cached --binary -- "${changed_files[@]}" > "$RUNNER_TEMP/blood-update.patch"
           cp "$RUNNER_TEMP/blood-update.json" "$RUNNER_TEMP/manifest.json"
           git rev-parse HEAD > "$RUNNER_TEMP/base-sha.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -131,15 +154,15 @@ jobs:
           import subprocess
           from pathlib import Path
 
-          root = Path(__import__("os").environ["RUNNER_TEMP"]) / "blood-update"
+          root = Path(os.environ["RUNNER_TEMP"]) / "blood-update"
           manifest = json.loads((root / "manifest.json").read_text())
-          if manifest["status"] != "updated":
-              raise SystemExit("candidate manifest is not an update")
-          if manifest["changed_files"] != ["packages/blood/package.nix"]:
-              raise SystemExit("candidate manifest has an unexpected changed-file list")
           version = manifest["new_version"]
           if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None:
               raise SystemExit("candidate version is malformed")
+          version_file = f"packages/blood/versions/{version}.nix"
+          expected_files = sorted(["packages/blood/versions.nix", version_file])
+          if manifest["status"] != "updated" or manifest["changed_files"] != expected_files:
+              raise SystemExit("candidate manifest has an unexpected status or file list")
           if manifest["release_url"] != f"https://github.com/anomalyco/blood/releases/tag/v{version}":
               raise SystemExit("candidate release URL is unexpected")
           source_rev = manifest.get("source_rev")
@@ -150,44 +173,71 @@ jobs:
               raise SystemExit("candidate source hash is malformed")
           assets = manifest["assets"]
           expected_assets = {
-              "x86_64-linux": f"blood-{version}-linux-x86_64.tar.gz",
-              "aarch64-linux": f"blood-{version}-linux-arm64.tar.gz",
+              "x86_64-linux": ("x86_64", f"blood-{version}-linux-x86_64.tar.gz"),
+              "aarch64-linux": ("arm64", f"blood-{version}-linux-arm64.tar.gz"),
           }
-          systems = {asset["system"] for asset in assets}
-          if len(assets) != 2 or systems != set(expected_assets):
+          if len(assets) != 2 or {asset["system"] for asset in assets} != set(expected_assets):
               raise SystemExit("candidate does not contain exactly both Linux architectures")
-          if any(asset["name"] != expected_assets[asset["system"]] for asset in assets):
-              raise SystemExit("candidate contains an unexpected archive name")
-          if any(re.fullmatch(r"[0-9a-f]{64}", asset["sha256"]) is None for asset in assets):
-              raise SystemExit("candidate contains a malformed archive digest")
-          if any(re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", asset["sri"]) is None for asset in assets):
-              raise SystemExit("candidate contains a malformed SRI hash")
+          for asset in assets:
+              arch, name = expected_assets[asset["system"]]
+              if asset["name"] != name:
+                  raise SystemExit("candidate contains an unexpected archive name")
+              if re.fullmatch(r"[0-9a-f]{64}", asset["sha256"]) is None:
+                  raise SystemExit("candidate contains a malformed archive digest")
+              if re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", asset["sri"]) is None:
+                  raise SystemExit("candidate contains a malformed SRI hash")
           if (root / "base-sha.txt").read_text().strip() != os.environ["BASE_SHA"]:
               raise SystemExit("candidate artifact base does not match checkout")
           patch = root / "blood-update.patch"
           numstat = subprocess.check_output(["git", "apply", "--numstat", str(patch)], text=True)
-          paths = [line.split("\t", 2)[-1] for line in numstat.splitlines()]
-          if paths != ["packages/blood/package.nix"]:
+          paths = sorted(line.split("\t", 2)[-1] for line in numstat.splitlines())
+          if paths != expected_files:
               raise SystemExit(f"patch changes unexpected paths: {paths!r}")
           subprocess.run(["git", "apply", "--check", str(patch)], check=True)
           subprocess.run(["git", "apply", str(patch)], check=True)
-          package_text = Path("packages/blood/package.nix").read_text()
-          if f'  sourceRev = "{source_rev}";' not in package_text:
-              raise SystemExit("candidate source commit does not match package.nix")
-          if f'  sourceHash = "{source_hash}";' not in package_text:
-              raise SystemExit("candidate source hash does not match package.nix")
+          subprocess.run(["git", "add", "--", *expected_files], check=True)
+          registry = json.loads(
+              subprocess.check_output(["nix", "eval", "--json", "--file", "packages/blood/versions.nix"], text=True)
+          )
+          release = registry["releases"].get(version)
+          if not isinstance(release, dict) or release.get("version") != version:
+              raise SystemExit("candidate registry does not retain the selected release")
+          if registry.get("latest") != manifest.get("latest_after"):
+              raise SystemExit("candidate latest pointer differs from the update manifest")
+          if release.get("sourceRev") != source_rev or release.get("sourceHash") != source_hash:
+              raise SystemExit("candidate source pins do not match the update manifest")
+          if release.get("llvmMajor") != 21:
+              raise SystemExit("candidate does not use the validated LLVM 21 packaging toolchain")
+          expected_protocol = {
+              "bloodPackageLockSchema": 1,
+              "bloodPackageCacheSchema": 3,
+              "bloodPackageGitReceiptDomain": "blood.pkg.git.v3",
+              "bloodPackageTagReceiptDomain": "blood.pkg.tag.v1",
+              "bloodPackageWorkspaceReceiptDomain": "blood.pkg.ws-member.v2",
+          }
+          if any(release.get(key) != value for key, value in expected_protocol.items()):
+              raise SystemExit("candidate package protocol metadata is incompatible")
+          for asset in assets:
+              source = release["sources"][asset["system"]]
+              if source.get("arch") != expected_assets[asset["system"]][0] or source.get("hash") != asset["sri"]:
+                  raise SystemExit("candidate archive pins do not match the update manifest")
           PY
           test "$(git rev-parse HEAD)" = "$BASE_SHA"
-          test "$(git diff --name-only)" = packages/blood/package.nix
+          mapfile -t candidate_files < <(jq -r '.changed_files[]' "$RUNNER_TEMP/blood-update/manifest.json")
+          test "$(git diff --cached --name-only | sort)" = "$(printf '%s\n' "${candidate_files[@]}" | sort)"
       - name: Run updater unit tests
         run: nix develop --command python3 -m unittest discover -s tests -v
       - name: Check formatting
         run: |
-          cp packages/blood/package.nix "$RUNNER_TEMP/package-before-format.nix"
+          mapfile -t candidate_files < <(jq -r '.changed_files[]' "$RUNNER_TEMP/blood-update/manifest.json")
+          git diff --cached --binary -- "${candidate_files[@]}" > "$RUNNER_TEMP/before-format.patch"
           nix fmt
-          cmp packages/blood/package.nix "$RUNNER_TEMP/package-before-format.nix"
-          test "$(git diff --name-only)" = packages/blood/package.nix
-          git diff --check
+          git add -- "${candidate_files[@]}"
+          git diff --cached --binary -- "${candidate_files[@]}" > "$RUNNER_TEMP/after-format.patch"
+          cmp "$RUNNER_TEMP/before-format.patch" "$RUNNER_TEMP/after-format.patch"
+          test "$(git diff --cached --name-only | sort)" = "$(printf '%s\n' "${candidate_files[@]}" | sort)"
+          test -z "$(git diff --name-only)"
+          git diff --cached --check
       - name: Build lock-reader and package-builder fixtures
         run: |
           nix build --accept-flake-config --show-trace --print-build-logs .#checks.${{ matrix.system }}.blood-lock-reader
@@ -195,15 +245,25 @@ jobs:
       - name: Build pinned Git dependency fixture
         if: matrix.system == 'x86_64-linux'
         run: nix build --accept-flake-config --show-trace --print-build-logs .#bloodwerkChecks.x86_64-linux.git-dependency
-      - name: Check flake and build Blood natively
+      - name: Check flake and build fixed and latest Blood natively
         env:
           BLOOD_SYSTEM: ${{ matrix.system }}
         run: |
           nix flake check --accept-flake-config --show-trace --keep-going --print-build-logs
-          nix build --accept-flake-config --show-trace --print-build-logs .#blood
           expected_version=$(jq -r '.new_version' "$RUNNER_TEMP/blood-update/manifest.json")
+          expected_latest=$(jq -r '.latest_after' "$RUNNER_TEMP/blood-update/manifest.json")
+          version_attr="blood_${expected_version//./_}"
+          fixed_version=$(nix eval --raw ".#packages.${BLOOD_SYSTEM}.${version_attr}.version")
+          latest_version=$(nix eval --raw ".#packages.${BLOOD_SYSTEM}.blood_latest.version")
+          default_version=$(nix eval --raw ".#packages.${BLOOD_SYSTEM}.blood.version")
+          test "$fixed_version" = "$expected_version"
+          test "$latest_version" = "$expected_latest"
+          test "$default_version" = "$expected_latest"
+          nix build --accept-flake-config --show-trace --print-build-logs ".#${version_attr}"
           bash scripts/smoke-blood.sh "$(readlink -f result)" "$expected_version"
-
+          nix build --accept-flake-config --show-trace --print-build-logs .#blood_latest
+          bash scripts/smoke-blood.sh "$(readlink -f result)" "$expected_latest"
+          nix build --accept-flake-config --show-trace --print-build-logs .#blood
   propose:
     needs:
       - discover
@@ -241,15 +301,21 @@ jobs:
           old_version=$(jq -r '.old_version' "$manifest")
           new_version=$(jq -r '.new_version' "$manifest")
           release_url=$(jq -r '.release_url' "$manifest")
+          latest_after=$(jq -r '.latest_after' "$manifest")
           {
-            printf 'Automated Blood release update from %s to %s.\n\n' "$old_version" "$new_version"
+            printf 'Validated Blood release v%s.\n\n' "$new_version"
             printf 'Upstream release: %s\n\n' "$release_url"
+            printf 'Latest alias: %s -> %s.\n\n' "$old_version" "$latest_after"
             printf '| Nix system | Asset | SHA-256 |\n|---|---|---|\n'
             jq -r '.assets[] | "| \(.system) | `\(.name)` | `\(.sha256)` |"' "$manifest"
             printf '\nValidated on native x86_64-linux and aarch64-linux runners.\n\n'
             printf 'See [upstream upgrade notes](https://github.com/anomalyco/blood/releases/download/v%s/UPGRADE.md).\n' "$new_version"
           } > "$RUNNER_TEMP/pr-body.md"
-          echo "title=blood: $old_version -> $new_version" >> "$GITHUB_OUTPUT"
+          if [[ "$latest_after" == "$old_version" ]]; then
+            echo "title=blood: add $new_version" >> "$GITHUB_OUTPUT"
+          else
+            echo "title=blood: $old_version -> $latest_after" >> "$GITHUB_OUTPUT"
+          fi
       - name: Create or safely update the bot pull request
         if: steps.credentials.outputs.enabled == 'true'
         env:
@@ -257,11 +323,17 @@ jobs:
           PR_TITLE: ${{ steps.credentials.outputs.title }}
           PR_BRANCH: automation/blood-update
         run: |
+          manifest="$RUNNER_TEMP/blood-update/manifest.json"
+          mapfile -t changed_files < <(jq -r '.changed_files[]' "$manifest")
+          expected_files=$(printf '%s\n' "${changed_files[@]}" | sort)
+          version=$(jq -r '.new_version' "$manifest")
+          version_file="packages/blood/versions/$version.nix"
           current_main=$(git ls-remote origin refs/heads/main | cut -f1)
           if [[ "$current_main" != "$BASE_SHA" ]]; then
             echo 'main changed after candidate validation; aborting without publishing the patch.' >&2
             exit 1
           fi
+          git fetch origin refs/heads/main:refs/remotes/origin/main
           bot_login=$(gh api user --jq .login)
           if [[ -z "$bot_login" ]]; then
             echo 'Could not identify the configured bot token owner.' >&2
@@ -289,9 +361,9 @@ jobs:
               exit 1
             fi
             git fetch origin "refs/heads/$PR_BRANCH:refs/remotes/origin/$PR_BRANCH"
-            changed_files=$(git diff --name-only origin/main..."refs/remotes/origin/$PR_BRANCH")
-            if [[ "$changed_files" != packages/blood/package.nix ]]; then
-              echo 'The existing update branch contains unexpected files; refusing to overwrite it.' >&2
+            branch_files=$(git diff --name-only origin/main..."refs/remotes/origin/$PR_BRANCH" | sort)
+            if [[ "$branch_files" != "$expected_files" ]]; then
+              echo 'The existing update PR contains another unmerged release candidate; merge or close it before updating.' >&2
               exit 1
             fi
             while read -r commit; do
@@ -304,13 +376,14 @@ jobs:
             done < <(git rev-list origin/main.."refs/remotes/origin/$PR_BRANCH")
             git apply --check "$patch"
             git apply "$patch"
-            candidate_file="$RUNNER_TEMP/candidate-package.nix"
-            git show "refs/remotes/origin/$PR_BRANCH:packages/blood/package.nix" > "$candidate_file"
-            if ! cmp -s packages/blood/package.nix "$candidate_file"; then
+            git add -N -- "${changed_files[@]}"
+            if ! git diff --quiet "refs/remotes/origin/$PR_BRANCH" -- "${changed_files[@]}"; then
+              rm -f -- "$version_file"
               git reset --hard origin/main
               git checkout -B "$PR_BRANCH" origin/main
+              git apply --check "$patch"
               git apply "$patch"
-              git add packages/blood/package.nix
+              git add -- "${changed_files[@]}"
               git commit -m "$PR_TITLE"
               current_main=$(git ls-remote origin refs/heads/main | cut -f1)
               if [[ "$current_main" != "$BASE_SHA" ]]; then
@@ -319,6 +392,7 @@ jobs:
               fi
               git push --force-with-lease="refs/heads/$PR_BRANCH:$remote_oid" origin "$PR_BRANCH"
             else
+              rm -f -- "$version_file"
               git reset --hard origin/main
               git checkout -B "$PR_BRANCH" "refs/remotes/origin/$PR_BRANCH"
             fi
@@ -326,7 +400,7 @@ jobs:
             git checkout -b "$PR_BRANCH" origin/main
             git apply --check "$patch"
             git apply "$patch"
-            git add packages/blood/package.nix
+            git add -- "${changed_files[@]}"
             git commit -m "$PR_TITLE"
             current_main=$(git ls-remote origin refs/heads/main | cut -f1)
             if [[ "$current_main" != "$BASE_SHA" ]]; then
