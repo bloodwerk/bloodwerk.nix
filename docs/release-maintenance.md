@@ -1,61 +1,58 @@
 # Blood release maintenance
 
-## Release model
+## Registry model
 
-`packages/blood/versions.nix` is the authoritative registry. Each release has an immutable record under `packages/blood/versions/`. The record pins the upstream source revision and hash, the Linux archive hashes, the LLVM major version, and the Blood package protocol metadata.
+`packages/blood/versions/*.json` is the sole source of truth for versions and asset pins. Both Nix (`packages/blood/versions.nix`) and Python (`scripts/blood_registry.py`) read those files; there is no handwritten parallel list or latest pointer. `packages/blood/schema.json` documents the strict schema and `scripts/validate-blood-registry.py` performs offline validation, including duplicate-key rejection, canonical version/filename/tag checks, official asset URL checks, SRI SHA-256 pins, known Nix systems, capability implication rules, actual schema identifiers and allowed receipt domains. Unexpected files in the manifest directory fail validation.
 
-`blood` remains the rolling package. `blood_latest` resolves to the same derivation as the registry's `latest` fixed alias. Fixed aliases use the form `blood_<major>_<minor>_<patch>`. Existing release records must not be overwritten with different pins. Updating nixpkgs can change derivations, so consumers should commit their own `flake.lock`.
+Each manifest records schema version 1, stable version/tag/channel, immutable source commit and unpacked source hash, per-platform official archive URL/hash and capability flags, known incompatibilities, LLVM major and provenance. Absence of a platform means unavailable; null URLs/fake hashes are not allowed. `latest` and host-specific `blood_latest`/defaults are derived numerically, never lexicographically. Platform selection uses the host system. Capability defaults are unsupported; `offlineBuilds` implies `packageBuilder`; builder capability requires the verified lock/cache schemas and receipt domains. Compiler-only releases remain installable while builder selection fails early with version, host and reason.
 
-The current feature branch imports `0.0.29` without changing `latest = 0.0.30`. The updater verified its source and both archive hashes, and the x86_64 Linux package install and smoke checks passed. Native aarch64 validation has not yet run in this working tree. Do not merge or publish this candidate until the native ARM CI job passes. Remove or correct a retained release only after explicit review and documentation.
+A fixed compiler pins Blood's source revision, unpacked source hash and archive pins, not the entire dependency closure across repository revisions. Consumers must commit their own `flake.lock`; moving branches are not immutable environments. `blood`, fixed underscore/dash aliases and overlay `bloodVersions."<version>"` reference identical derivations for a package set. The overlay uses the caller's nixpkgs.
 
-## Automated updates
+## Prerelease, historical and correction policy
 
-`.github/workflows/update-blood.yml` polls the latest published release every six hours and supports manual dispatch on `main`. Dispatch accepts an exact `vX.Y.Z` tag, `keep_latest`, and `dry_run`. The updater does not walk intermediate releases if several appear between polls.
+- Only stable numeric `major.minor.patch` versions with no leading zeros are accepted. Drafts and prereleases are excluded. Prerelease ordering would require an explicit reviewed policy before support.
+- Linux releases before 0.0.24 are refused by the updater unless a reviewed manifest is added manually with native standard-library evidence. The reference overlay's patching/stdlib hypothesis is documented in [compatibility](compatibility.md), not treated as universal proof.
+- Existing manifests are immutable pins. Identical imports are no-ops; conflicting content fails hard without rewriting. Do not silently substitute archive-byte hashes for unpacked source hashes or vice versa.
+- To correct metadata, make a reviewed change with rationale and verification evidence, preserving provenance. Never rewrite pins to make a failing build pass.
+- Withdrawing a release does not delete history silently. Record the incompatibility/reason, remove it from supported platform/capability selection only through an explicit reviewed change, document impact on fixed-version consumers and keep audit history. Rolling back `latest` by deleting a newer manifest is forbidden; pin the previous Bloodwerk revision instead.
 
-The updater verifies stable release metadata, the exact source tag and commit, compatibility metadata, both expected Linux assets, `SHA256SUMS.txt`, GitHub API digests, and independently computed archive hashes. It computes the Nix source hash over the unpacked source tree. It does not claim that publisher signatures or attestations were verified.
+## Updater operations
 
-A successful append writes a new version record and updates the registry only when needed. A historical import uses `--keep-latest`. Identical records are no-ops. Conflicting records fail instead of overwriting an existing version. Writes use a process lock and atomic publication with rollback on write failure. The workflow also serializes update runs with GitHub Actions concurrency.
-
-For example, from a checkout:
+From a checkout:
 
 ```sh
 nix develop
 python3 -m unittest discover -s tests -v
+python3 scripts/validate-blood-registry.py
 python3 packages/blood/update.py --check
-python3 packages/blood/update.py --dry-run --tag v0.0.29 --keep-latest
-python3 packages/blood/update.py --apply --tag v0.0.29 --keep-latest
+python3 packages/blood/update.py --dry-run
+python3 packages/blood/update.py --apply
+python3 packages/blood/update.py --apply --tag v0.0.29
+python3 packages/blood/update.py --backfill
+python3 packages/blood/update.py --apply --backfill
+python3 packages/blood/update.py --verify-all
+python3 packages/blood/update.py --verify-all --remote
+python3 packages/blood/update.py --list
 ```
 
-`--apply` changes the registry and release file in the working tree. Review both changes, format them, then run native package validation before proposing or merging them. No updater mode changes `flake.lock` or writes directly to `main`.
+- `--check` paginates the official release API, skips drafts/prereleases, validates tags and reports new eligible versions without writes.
+- `--apply` imports the newest eligible missing release; `--apply --tag TAG` imports one exact stable release. `--backfill` plans older missing releases and writes only with `--apply`, never lowering the derived latest. Backfill excludes pre-0.0.24 releases.
+- `--dry-run`/`--check` with an explicit tag validates a candidate without writing. Network failures retry with bounded timeouts/backoff; rate limits report clearly without tokens.
+- Verification resolves lightweight and annotated tags through the Git data API to an immutable commit, downloads the source archive, validates version/lock/receipt compatibility before hashing, computes the unpacked Nix source hash, downloads `SHA256SUMS.txt` and archives, cross-checks GitHub API digests and actual archive SHA-256. Missing mandatory checksum material, ambiguous assets, digest disagreement, malformed JSON or same-tag mutation fail closed. Missing optional platform assets yield absence rather than fabricated pins.
+- Writes use a process lock, canonical deterministic JSON, pre-write snapshot checks, atomic temp-file replace and rollback of all files on failure. All candidates in a multi-release apply are validated before publishing. Tests mock upstream access and cover pagination, drafts, prereleases, annotated tags, malformed tags, missing/duplicate assets, checksum mismatch/absence, digest disagreement, network failure/retry, rate limiting, identical/conflicting manifests, deterministic serialization, failed atomic writes, backfill without downgrade and per-platform latest.
+- New manifests default compiler-only. Pass `--enable-builder` only when source compatibility and native application/library/offline checks have passed. The scheduled workflow performs required native x86_64/aarch64 validation before creating a PR, and merge remains manual.
+- `--verify-all` is offline schema/registry verification. `--remote` additionally rechecks committed pins against upstream. Updater tests do not require live network.
 
-## Native validation and pull requests
+## Automated workflow and CI security
 
-Candidate discovery verifies the update and prepares a patch containing only `packages/blood/versions.nix` and the new version file. The patch is applied to the same base commit on native `ubuntu-24.04` and `ubuntu-24.04-arm` runners. Both jobs run updater tests, formatting checks, lock-reader and package-builder fixtures, `nix flake check`, the candidate fixed package and latest package install checks, and compiler smoke checks. The x86_64 job also runs the pinned Git-dependency integration fixture. A proposal job waits for both native jobs before creating or updating a pull request.
+`.github/workflows/update-blood.yml` polls every six hours and supports manual dispatch with `tag`, `keep_latest` (deprecated compatibility flag; latest is derived) and `dry_run`. It runs tests, imports with `--apply --enable-builder`, checks the changed-file set is exactly the new JSON manifest, formats and uploads a patch artifact, then applies it on native `ubuntu-24.04` and `ubuntu-24.04-arm` runners. Those jobs validate the manifest pins/capabilities, run tests/formatting, builder/lock checks, `nix flake check` and oldest/latest smoke tests on the candidate. Discovery and validation receive no write token. Only the proposal job can receive `BLOODWERK_BOT_TOKEN`, a narrowly scoped fine-grained token with Contents and Pull requests write access. Without it the report says no PR was created. Never use `pull_request_target` or pass tokens to compilers/builds.
 
-Validation jobs receive no write token. To allow PR creation, add `BLOODWERK_BOT_TOKEN` as a fine-grained token scoped to this repository with **Contents: Read and write** and **Pull requests: Read and write**. A GitHub App installation token can be used instead if the workflow is changed to mint it at job start. Do not pass this token to discovery, package builds, the Blood compiler, or the validation matrix. PRs made with this credential trigger the ordinary `pull_request` CI workflow.
+CI `.github/workflows/ci.yml` runs updater tests, offline registry validation, all-systems flake evaluation, flake checks, native x86_64/aarch64 builder checks and oldest/newest release smoke tests. `macos-14` native validation is absent because no Darwin compiler/builder support is advertised; see [Apple Silicon](apple-silicon.md). Required checks must fail on integrity errors; do not use `continue-on-error`.
 
-Without the secret, scheduled detection and candidate validation still run. The proposal job reports that it did not create a PR. This is a setup limitation, not evidence that PR publication was tested. Do not substitute `pull_request_target` or expose write credentials to a build job.
+## Reproducing verification and provenance
 
-The bot uses one branch, `automation/blood-update`, and updates one open PR. It refuses to overwrite a branch without a matching open bot PR, a branch containing unexpected file paths, or a branch containing non-bot commits. Existing branches are updated with `--force-with-lease`. If `main` moves during validation, publication stops and a later scheduled or manual run must prepare a new candidate. Merge remains manual. Configure branch protection separately because the workflow cannot make checks required.
+Record exact host, Nix version, commit, commands and results in [compatibility](compatibility.md). GitHub asset digests and `SHA256SUMS.txt` are consistency checks, not publisher signatures. Upstream release attestations are not verified and no such claim is made. `blood` package metadata declares the archive's MIT license; no unverified maintainer identity is invented.
 
-Recommended required checks for `main` are `updater-tests`, `flake-check`, `blood-linux-x86_64`, `blood-linux-aarch64`, and `blood-git-dependency`.
+## Recovery and rollback
 
-## Compiler source and package-cache compatibility
-
-The installed compiler is the upstream Linux binary release. Each release record also pins the matching source tag used by the reusable builder. The updater verifies the source version, package-lock schema, and package-cache receipt formats, then calculates the unpacked source hash with Nix. It fails closed if required metadata cannot be established.
-
-The builder separately declares package-lock schema 1, Bloodwerk cache-helper schema 3, and the `blood.pkg.git.v3`, `blood.pkg.tag.v1`, and `blood.pkg.ws-member.v2` receipt domains. These are compatibility gates, not claims that the upstream lock schema and helper schema are the same version. A compiler package with missing or different compatibility metadata fails evaluation. If upstream changes lock fields, receipt contents, or cache semantics, update the parser, helper, and fixtures before changing these gates. Do not bump a schema constant to bypass a failed compatibility check.
-
-The builder prepares official and immutable Git dependencies before invoking Blood. Git source acquisition is pinned by the lock commit and may happen while Nix evaluates the package. Compiler commands inside the derivation use `--offline`, isolated HOME, cache, and database paths, and the prepared local package cache. Do not add a package-manager fetch step to the derivation.
-
-## Package metadata
-
-The published archive includes its MIT license, and `packages/blood/package.nix` declares `lib.licenses.mit`. No Nixpkgs maintainer identity was verified from the repository or upstream release metadata, so the derivation does not invent one. Add a verified maintainer before publishing package ownership or contact information.
-
-## Failure handling and rollback
-
-A failure caused by a missing or duplicate asset, malformed checksum, digest disagreement, same-tag mutation, unexpected URL, incompatible source tree, unsupported lock or cache schema, or API error is fail-closed. Do not copy a guessed hash into a release record. Inspect the upstream release and rerun after resolving the cause. GitHub API digests and `SHA256SUMS.txt` provide cross-checks, not an independent publisher signature.
-
-If a candidate PR fails CI, leave it unmerged. Fix the packaging or upstream incompatibility in a normal reviewed change, or close the candidate PR. If a bot branch was edited by a human, the workflow refuses to replace it. Review and close that PR or remove the stale branch before retrying. The current `main` remains the last published release.
-
-Consumers pin this flake through their own `flake.lock`. To roll back, restore a known-good Bloodwerk revision in that lockfile and rebuild, or use `nix profile rollback` for a profile installation. Updating this repository does not update downstream locked inputs.
+A failed candidate stays unmerged. Fix packaging/upstream incompatibility in a normal reviewed change or close the candidate PR. If the bot branch was altered or main moved during validation the workflow refuses to overwrite it. Consumers roll back by restoring a previous Bloodwerk input revision in `flake.lock` or `nix profile rollback`. Reverting a repository commit is preferred over deleting manifests. Existing CI runner gaps and historical exclusions must remain documented rather than hidden.
