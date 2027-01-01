@@ -41,6 +41,37 @@ else
       blood = pkgs.blood_0_0_30;
     };
 
+    olderCompiler = buildBloodPackage {
+      pname = "blood-builder-older-compiler";
+      version = "0.1.0";
+      src = "${fixtures}/app";
+      compiler = pkgs.blood_0_0_28;
+    };
+
+    olderLibrary = buildBloodPackage {
+      pname = "blood-builder-older-library";
+      version = "0.1.0";
+      src = "${fixtures}/library";
+      kind = "library";
+      compiler = pkgs.blood_0_0_28;
+    };
+
+    isolated28 = buildBloodPackage {
+      pname = "blood-builder-isolated-28";
+      version = "0.1.0";
+      src = "${fixtures}/git-dep";
+      lockFile = "${fixtures}/git-dep/package.lock";
+      compiler = pkgs.blood_0_0_28;
+    };
+
+    isolated30 = buildBloodPackage {
+      pname = "blood-builder-isolated-30";
+      version = "0.1.0";
+      src = "${fixtures}/git-dep";
+      lockFile = "${fixtures}/git-dep/package.lock";
+      compiler = pkgs.blood_0_0_30;
+    };
+
     library = buildBloodPackage {
       pname = "blood-builder-library";
       version = "0.1.0";
@@ -182,6 +213,32 @@ else
         compiler = unsupportedTagReceiptCompiler;
       }).drvPath
     );
+    compilerOnlyCompiler = blood // {
+      capabilities = blood.capabilities // {
+        packageBuilder = false;
+        offlineBuilds = false;
+        lockSchemas = [ ];
+        cacheSchemas = [ ];
+        gitReceiptDomain = "";
+        tagReceiptDomain = "";
+        workspaceReceiptDomain = "";
+      };
+      bloodPackageCacheSchema = null;
+      bloodPackageLockSchema = null;
+      bloodPackageGitReceiptDomain = "";
+      bloodPackageTagReceiptDomain = "";
+      bloodPackageWorkspaceReceiptDomain = "";
+    };
+
+    compilerOnly = builtins.tryEval (
+      (buildBloodPackage {
+        pname = "blood-builder-compiler-only";
+        version = "0.1.0";
+        src = "${fixtures}/app";
+        compiler = compilerOnlyCompiler;
+      }).drvPath
+    );
+
     unsupportedSchema = builtins.tryEval (
       (buildBloodPackage {
         pname = "blood-builder-unsupported-schema";
@@ -192,6 +249,8 @@ else
     );
   in
   assert fixedCompiler.passthru.compiler.drvPath == pkgs.blood_0_0_30.drvPath;
+  assert isolated28.passthru.pkgCache.drvPath != isolated30.passthru.pkgCache.drvPath;
+  assert !compilerOnly.success;
   assert !staleCommit.success;
   assert !unsupportedSchema.success;
   assert !unsupportedLockSchema.success;
@@ -202,6 +261,7 @@ else
       nativeBuildInputs = [
         application
         fixedCompiler
+        olderCompiler
         library
         workspace
         native
@@ -214,6 +274,8 @@ else
     ''
       test "$(blood-builder-app)" = "hello from bloodwerk"
       test "$(blood-builder-fixed-compiler)" = "hello from bloodwerk"
+      test "$(blood-builder-older-compiler)" = "hello from bloodwerk"
+      test -f ${olderLibrary}/share/blood/blood-builder-older-library/lib.blood
       test "$(blood-builder-workspace)" = "area=12"
       grep -E '^crc [0-9]+$' <(blood-builder-native)
       test "$(blood-builder-external)" = "hello from http_app"

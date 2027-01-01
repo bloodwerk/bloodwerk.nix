@@ -121,6 +121,10 @@ let
     else
       null;
   entries = if lockPath == null then [ ] else lockReader.read lockPath;
+  compilerVersion = compiler.version or "unknown";
+  compilerSystem = stdenv.hostPlatform.system;
+  compilerCapabilities = compiler.capabilities or { };
+  compilerBuilderCapability = compilerCapabilities.packageBuilder or false;
   compilerSchema = compiler.bloodPackageCacheSchema or null;
   compilerLockSchema = compiler.bloodPackageLockSchema or null;
   compilerGitReceiptDomain = compiler.bloodPackageGitReceiptDomain or null;
@@ -164,16 +168,20 @@ else if kind == "library" && entry != null then
   throw "buildBloodPackage: library packages do not accept entry; they are source outputs, not executables"
 else if kind == "application" && !programNameOk then
   throw "buildBloodPackage: meta.mainProgram must be a plain executable name"
+else if compiler == null then
+  throw "buildBloodPackage: no Blood compiler is available for ${compilerSystem}"
+else if !compilerBuilderCapability then
+  throw "buildBloodPackage: compiler ${compilerVersion} for ${compilerSystem} does not advertise the packageBuilder capability; install it as a standalone compiler or select a builder-compatible release"
 else if compilerSchema != cacheSchema then
-  throw "buildBloodPackage: compiler declares package-cache schema ${builtins.toJSON compilerSchema}, but this builder supports schema ${toString cacheSchema}"
+  throw "buildBloodPackage: compiler ${compilerVersion} for ${compilerSystem} declares package-cache schema ${builtins.toJSON compilerSchema}, but this builder supports schema ${toString cacheSchema}"
 else if compilerLockSchema != lockSchema then
-  throw "buildBloodPackage: compiler declares package-lock schema ${builtins.toJSON compilerLockSchema}, but this reader supports schema ${toString lockSchema}"
+  throw "buildBloodPackage: compiler ${compilerVersion} for ${compilerSystem} declares package-lock schema ${builtins.toJSON compilerLockSchema}, but this reader supports schema ${toString lockSchema}"
 else if compilerGitReceiptDomain != gitReceiptDomain then
-  throw "buildBloodPackage: compiler Git receipt domain ${builtins.toJSON compilerGitReceiptDomain} does not match ${gitReceiptDomain}"
+  throw "buildBloodPackage: compiler ${compilerVersion} for ${compilerSystem} Git receipt domain ${builtins.toJSON compilerGitReceiptDomain} does not match ${gitReceiptDomain}"
 else if compilerTagReceiptDomain != tagReceiptDomain then
-  throw "buildBloodPackage: compiler tag receipt domain ${builtins.toJSON compilerTagReceiptDomain} does not match ${tagReceiptDomain}"
+  throw "buildBloodPackage: compiler ${compilerVersion} for ${compilerSystem} tag receipt domain ${builtins.toJSON compilerTagReceiptDomain} does not match ${tagReceiptDomain}"
 else if compilerWorkspaceReceiptDomain != workspaceReceiptDomain then
-  throw "buildBloodPackage: compiler workspace receipt domain ${builtins.toJSON compilerWorkspaceReceiptDomain} does not match ${workspaceReceiptDomain}"
+  throw "buildBloodPackage: compiler ${compilerVersion} for ${compilerSystem} workspace receipt domain ${builtins.toJSON compilerWorkspaceReceiptDomain} does not match ${workspaceReceiptDomain}"
 else
   stdenv.mkDerivation (
     builtins.removeAttrs args [
