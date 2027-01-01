@@ -58,6 +58,8 @@ jobs:
   blood-linux-x86_64:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      BLOOD_SYSTEM: x86_64-linux
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -67,25 +69,38 @@ jobs:
           extra_nix_config: |
             extra-experimental-features = nix-command flakes
             accept-flake-config = true
+      - name: Validate registry offline
+        run: python3 scripts/validate-blood-registry.py >/dev/null
       - name: Build Blood lock reader and package builder checks on x86_64
         run: |
           nix build --accept-flake-config --print-build-logs --show-trace .#checks.x86_64-linux.blood-lock-reader
           nix build --accept-flake-config --print-build-logs --show-trace .#checks.x86_64-linux.build-blood-package
-      - name: Build Blood and run native smoke tests
+      - name: Build oldest, newest and middle Blood releases and run native smoke tests
         run: |
-          nix build --accept-flake-config --print-build-logs --show-trace .#blood
-          version=$(nix eval --raw .#packages.x86_64-linux.blood.version)
-          bash scripts/smoke-blood.sh "$(readlink -f result)" "$version"
-          nix build --accept-flake-config --print-build-logs --show-trace .#blood_latest
+          mapfile -t versions < <(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from scripts.blood_registry import load_registry, host_versions
+          reg = load_registry(Path("packages/blood/versions"))
+          print("\n".join(host_versions(reg, "x86_64-linux")))
+          PY
+          )
+          test "${#versions[@]}" -ge 2
+          for version in "${versions[0]}" "${versions[-1]}"; do
+            attr="blood_${version//./_}"
+            nix build --accept-flake-config --print-build-logs --show-trace ".#${attr}"
+            bash scripts/smoke-blood.sh "$(readlink -f result)" "$version"
+          done
           latest_version=$(nix eval --raw .#packages.x86_64-linux.blood_latest.version)
-          fixed_version=$(nix eval --raw .#packages.x86_64-linux.blood_0_0_30.version)
-          test "$latest_version" = "$version"
-          test "$fixed_version" = "0.0.30"
-          nix build --accept-flake-config --print-build-logs --show-trace .#blood_0_0_30
+          default_version=$(nix eval --raw .#packages.x86_64-linux.blood.version)
+          test "$latest_version" = "${versions[-1]}"
+          test "$default_version" = "${versions[-1]}"
 
   blood-linux-aarch64:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
+    env:
+      BLOOD_SYSTEM: aarch64-linux
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -95,16 +110,27 @@ jobs:
           extra_nix_config: |
             extra-experimental-features = nix-command flakes
             accept-flake-config = true
+      - name: Validate registry offline
+        run: python3 scripts/validate-blood-registry.py >/dev/null
       - name: Build Blood package builder check on ARM64
         run: nix build --accept-flake-config --print-build-logs --show-trace .#checks.aarch64-linux.build-blood-package
-      - name: Build Blood and run native smoke tests
+      - name: Build oldest and newest Blood releases and run native smoke tests
         run: |
-          nix build --accept-flake-config --print-build-logs --show-trace .#blood
-          version=$(nix eval --raw .#packages.aarch64-linux.blood.version)
-          bash scripts/smoke-blood.sh "$(readlink -f result)" "$version"
-          nix build --accept-flake-config --print-build-logs --show-trace .#blood_latest
+          mapfile -t versions < <(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from scripts.blood_registry import load_registry, host_versions
+          reg = load_registry(Path("packages/blood/versions"))
+          print("\n".join(host_versions(reg, "aarch64-linux")))
+          PY
+          )
+          test "${#versions[@]}" -ge 2
+          for version in "${versions[0]}" "${versions[-1]}"; do
+            attr="blood_${version//./_}"
+            nix build --accept-flake-config --print-build-logs --show-trace ".#${attr}"
+            bash scripts/smoke-blood.sh "$(readlink -f result)" "$version"
+          done
           latest_version=$(nix eval --raw .#packages.aarch64-linux.blood_latest.version)
-          fixed_version=$(nix eval --raw .#packages.aarch64-linux.blood_0_0_30.version)
-          test "$latest_version" = "$version"
-          test "$fixed_version" = "0.0.30"
-          nix build --accept-flake-config --print-build-logs --show-trace .#blood_0_0_30
+          default_version=$(nix eval --raw .#packages.aarch64-linux.blood.version)
+          test "$latest_version" = "${versions[-1]}"
+          test "$default_version" = "${versions[-1]}"

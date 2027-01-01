@@ -54,7 +54,7 @@ jobs:
           BLOOD_KEEP_LATEST: ${{ inputs.keep_latest }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          args=(--apply)
+          args=(--apply --enable-builder)
           if [[ -n "$BLOOD_TAG" ]]; then
             args+=(--tag "$BLOOD_TAG")
           fi
@@ -77,9 +77,9 @@ jobs:
         run: |
           manifest="$RUNNER_TEMP/blood-update.json"
           version=$(jq -r '.new_version' "$manifest")
-          version_file="packages/blood/versions/$version.nix"
+          version_file="packages/blood/versions/$version.json"
           mapfile -t changed_files < <(jq -r '.changed_files[]' "$manifest")
-          expected_files=$(printf '%s\n' packages/blood/versions.nix "$version_file" | sort)
+          expected_files=$(printf '%s\n' "$version_file" | sort)
           actual_manifest_files=$(printf '%s\n' "${changed_files[@]}" | sort)
           if [[ "$actual_manifest_files" != "$expected_files" ]]; then
             printf 'Unexpected manifest files:\n%s\n' "$actual_manifest_files" >&2
@@ -159,8 +159,8 @@ jobs:
           version = manifest["new_version"]
           if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None:
               raise SystemExit("candidate version is malformed")
-          version_file = f"packages/blood/versions/{version}.nix"
-          expected_files = sorted(["packages/blood/versions.nix", version_file])
+          version_file = f"packages/blood/versions/{version}.json"
+          expected_files = [version_file]
           if manifest["status"] != "updated" or manifest["changed_files"] != expected_files:
               raise SystemExit("candidate manifest has an unexpected status or file list")
           if manifest["release_url"] != f"https://github.com/anomalyco/blood/releases/tag/v{version}":
@@ -204,23 +204,28 @@ jobs:
               raise SystemExit("candidate registry does not retain the selected release")
           if registry.get("latest") != manifest.get("latest_after"):
               raise SystemExit("candidate latest pointer differs from the update manifest")
-          if release.get("sourceRev") != source_rev or release.get("sourceHash") != source_hash:
+          source = release.get("source", {})
+          if source.get("rev") != source_rev or source.get("hash") != source_hash:
               raise SystemExit("candidate source pins do not match the update manifest")
           if release.get("llvmMajor") != 21:
               raise SystemExit("candidate does not use the validated LLVM 21 packaging toolchain")
-          expected_protocol = {
-              "bloodPackageLockSchema": 1,
-              "bloodPackageCacheSchema": 3,
-              "bloodPackageGitReceiptDomain": "blood.pkg.git.v3",
-              "bloodPackageTagReceiptDomain": "blood.pkg.tag.v1",
-              "bloodPackageWorkspaceReceiptDomain": "blood.pkg.ws-member.v2",
+          expected_capabilities = {
+              "packageBuilder": True,
+              "offlineBuilds": True,
+              "lockSchemas": [1],
+              "cacheSchemas": [3],
+              "gitReceiptDomain": "blood.pkg.git.v3",
+              "tagReceiptDomain": "blood.pkg.tag.v1",
+              "workspaceReceiptDomain": "blood.pkg.ws-member.v2",
           }
-          if any(release.get(key) != value for key, value in expected_protocol.items()):
-              raise SystemExit("candidate package protocol metadata is incompatible")
           for asset in assets:
-              source = release["sources"][asset["system"]]
-              if source.get("arch") != expected_assets[asset["system"]][0] or source.get("hash") != asset["sri"]:
-                  raise SystemExit("candidate archive pins do not match the update manifest")
+              platform = release.get("platforms", {}).get(asset["system"], {})
+              if platform.get("url") != f"https://github.com/anomalyco/blood/releases/download/v{version}/{asset['name']}":
+                  raise SystemExit("candidate archive URL does not match the update manifest")
+              if platform.get("hash") != asset["sri"]:
+                  raise SystemExit("candidate archive pin does not match the update manifest")
+              if platform.get("capabilities") != expected_capabilities:
+                  raise SystemExit("candidate package protocol metadata is incompatible")
           PY
           test "$(git rev-parse HEAD)" = "$BASE_SHA"
           mapfile -t candidate_files < <(jq -r '.changed_files[]' "$RUNNER_TEMP/blood-update/manifest.json")
@@ -327,7 +332,7 @@ jobs:
           mapfile -t changed_files < <(jq -r '.changed_files[]' "$manifest")
           expected_files=$(printf '%s\n' "${changed_files[@]}" | sort)
           version=$(jq -r '.new_version' "$manifest")
-          version_file="packages/blood/versions/$version.nix"
+          version_file="packages/blood/versions/$version.json"
           current_main=$(git ls-remote origin refs/heads/main | cut -f1)
           if [[ "$current_main" != "$BASE_SHA" ]]; then
             echo 'main changed after candidate validation; aborting without publishing the patch.' >&2

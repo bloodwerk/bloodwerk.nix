@@ -19,7 +19,9 @@ jobs:
           extra_nix_config: |
             extra-experimental-features = nix-command flakes
             accept-flake-config = true
-      - name: Regenerate README package docs
-        run: python3 ./scripts/generate-package-docs.py
-      - name: Check for uncommitted README changes
-        run: git diff --exit-code -- README.md
+      - name: Regenerate README package docs and Blood catalog
+        run: |
+          python3 ./scripts/generate-package-docs.py
+          python3 ./scripts/generate-blood-catalog.py
+      - name: Check for uncommitted generated documentation changes
+        run: git diff --exit-code -- README.md docs/capabilities.md
